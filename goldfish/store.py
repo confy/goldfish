@@ -6,6 +6,7 @@ import re
 import sqlite3
 import zlib
 
+from . import changes
 from .ingest import is_harness
 
 DB = os.path.expanduser(os.environ.get("GOLDFISH_DB", "~/.local/share/goldfish/goldfish.db"))
@@ -46,36 +47,14 @@ def add_functions(db):
     db.create_function("regexp", 2, regexp, deterministic=True)
     db.create_function("ln", 1, math.log, deterministic=True)
     db.create_function("is_harness", 1, is_harness, deterministic=True)
-    db.create_function("git_outcome", 1, git_outcome, deterministic=True)
-    db.create_function("git_branch", 1, git_branch, deterministic=True)
+    db.create_function("git_outcome", 1, changes.git_outcome, deterministic=True)
+    db.create_function("git_branch", 1, changes.git_branch, deterministic=True)
+    db.create_function("bash_change", 1, changes.bash_change, deterministic=True)
+    db.create_function("mcp_change", 2, changes.mcp_change, deterministic=True)
 
 
 def regexp(pattern, value):
     return value is not None and re.search(pattern, value) is not None
-
-
-# A git commit, push or tag that changes something: after &&, ;, |, a newline, an env var, sudo, a loop or $( ),
-# with -C/-c options before the subcommand. Not a dry-run push, or a tag call that lists tags.
-GIT_OUTCOME = re.compile(
-    r"(^command: |&& |\|\| |; |\| |\n|=\S+ |sudo |do |then |else |\(|\{ |time |xargs )git( -[cC] \S+| --[\w-]+(=\S+)?)* ("
-    r"commit|push(?![^\n;&|]* (--dry-run|-n)\b)|tag(?=[ \t]+-?[\w.])(?![ \t]+(-l|--list|-n\d*|--sort|--contains"
-    r"|--no-contains|--points-at|--merged|--no-merged|--column|--format|-v|--verify)\b))\b"
-)
-# the branch git printed: a commit's "[main abc1234]", or a push's "abc1234..def5678  main -> main"
-GIT_BRANCH = re.compile(
-    r"^\[(\S+)(?: \(root-commit\))? [0-9a-f]{7,}\]"
-    r"|^\s*[+*]?\s*(?:[0-9a-f]{7,}\.\.\.?[0-9a-f]{7,}|\[new branch\])\s+\S+ -> (\S+)",
-    re.M,
-)
-
-
-def git_outcome(command):
-    return command is not None and GIT_OUTCOME.search(command) is not None
-
-
-def git_branch(output):
-    m = GIT_BRANCH.search(output or "")
-    return m and (m[1] or m[2])
 
 
 def apply_schema(db):

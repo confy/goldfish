@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 import goldfish
-from goldfish import cli, git, ingest, store, transcripts
+from goldfish import changes, cli, git, ingest, store, transcripts
 from goldfish.redact import redact
 
 
@@ -591,6 +591,76 @@ def test_errors_and_actions(env):
         "command: cd ~/k && helm upgrade web ./chart",
         "key: GS-1",
     ]
+
+
+CHANGES = [
+    "talosctl apply-config --insecure -n 10.0.21.201 -f controlplane.yaml",
+    "talosctl $o bootstrap && echo done",
+    "vault policy write vault-sync p.hcl",
+    "ssh -o BatchMode=yes lumo@host 'docker rm -f x; true'",
+    "ssh admin@10.0.21.238 'sudo systemctl restart kubelet'",
+    "scp -q a.tgz Administrator@10.0.21.233:C:/build/ && echo ok",
+    "rsync -a dist/ lumo@host:/opt/x",
+    "sudo reboot",
+    'psql "$URL" -c "UPDATE software.release SET project = \'T9i\' WHERE id = 2"',
+    "curl -s -X POST https://api.bitbucket.org/2.0/x -d '{}'",
+    "curl -s localhost:13000/api/v2/silences -d '{}'",
+    "curl -s 'https://x/api?a=1&b=2' --data-binary @f | jq .",
+    "aws s3 cp ./site s3://bucket/ --recursive",
+    "aws ec2 stop-instances --instance-ids i-1",
+    "kubectl apply -f - <<EOF\nkind: ConfigMap\nEOF",
+    "ssh host bash <<'EOF'\ngit push origin main\nEOF",
+    "MSG_FROM_USER=1 git -c a=b commit -m x",
+    "for r in a b; do git -C $r push; done",
+]
+NOT_CHANGES = [
+    "curl -s -G https://loki/api/v1/query --data-urlencode 'query=y'",
+    "curl -s https://x/status | cut -d' ' -f1",
+    "aws s3 cp s3://bucket/terraform.tfstate - | jq .",
+    "aws logs start-query --log-group-name x",
+    "python3 - <<'EOF'\nprint('docker push x')\nEOF",
+    "cat > notes.md <<'EOF'\ngit push origin main\nEOF\necho ok",
+    "scp host:/var/log/x.log .",
+    "kubectl -n db exec pod -- psql -tAc 'select 1'",
+    "grep 'git commit' x",
+    "talosctl get members",
+    "vault kv get kv/x",
+    "git tag --sort=-creatordate | head",
+    "git grep 'retry =\\|def reboot' -- qa",
+    "cat > copy.sh <<'EOF'\nsudo reboot\nEOF",
+]
+
+
+@pytest.mark.parametrize("command", CHANGES)
+def test_bash_changes(command):
+    assert changes.bash_change(f"command: {command}")
+
+
+@pytest.mark.parametrize("command", NOT_CHANGES)
+def test_bash_reads(command):
+    assert not changes.bash_change(f"command: {command}")
+
+
+def test_mcp_changes():
+    writes = [
+        "mcp__claude_ai_Atlassian_MCP__executeWrite",
+        "mcp__claude_ai_Atlassian_MCP__transitionJiraIssue",
+        "mcp__claude_ai_Slack__slack_send_message",
+        "mcp__switchboard__call_api_write",
+        "mcp__claude-artifacts__publish_version",
+    ]
+    reads = [
+        "mcp__claude_ai_Microsoft_365__sharepoint_search",
+        "mcp__claude_ai_Microsoft_365__sharepoint_folder_search",
+        "mcp__claude_ai_Atlassian_MCP__executeRead",
+        "mcp__claude_ai_Atlassian_MCP__getAccessibleAtlassianResources",
+        "mcp__claude-artifacts__read_shared_artifact",
+    ]
+    assert all(changes.mcp_change(t, "") for t in writes)
+    assert not any(changes.mcp_change(t, "") for t in reads)
+    meraki = "mcp__Meraki_Full_API__call_meraki_api"
+    assert changes.mcp_change(meraki, "method: updateDeviceSwitchPort\nparameters: {}")
+    assert not changes.mcp_change(meraki, "method: getOrganizations\nparameters: {}")
 
 
 def test_loaded_cost_and_last_used(env):

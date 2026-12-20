@@ -78,27 +78,9 @@ CREATE VIEW actions AS
     FROM events c
     JOIN sessions s ON s.id = c.session_id
     LEFT JOIN events r ON r.ref = c.ref AND r.kind = 'tool_result'
+    -- what counts as a change is in changes.py
     WHERE c.kind = 'tool_use' AND (
-        -- LIKE first: it's C, and the Python regex behind git_outcome costs ~1s over every Bash call
-        (c.tool = 'Bash' AND c.text LIKE '%git %' AND git_outcome(c.text))
-        -- a Bash command that starts the call, or follows &&, ;, |, a newline, an env var or sudo
-        OR (c.tool = 'Bash' AND c.text REGEXP '(^command: |&& |; |\| |\n|=\S+ |sudo )('
-            || 'kubectl( -\S+(=\S+| \S+)?)* (apply|create|delete|patch|replace|edit|scale|annotate|label|set|cordon|uncordon|drain|rollout (restart|undo))\b'
-            || '|helm (install|upgrade|uninstall|rollback|delete)\b'
-            || '|argocd app (sync|delete|rollback|set|create|terminate-op)\b'
-            || '|(terraform|tofu) (apply|destroy|import)\b'
-            || '|vault (write|delete|put|patch|kv (put|patch|delete|destroy|rollback))\b'
-            || '|docker (push|tag)\b'
-            || '|gh (pr|issue|release) (create|merge|close|comment|edit|delete)\b'
-            || '|aws (s3 (cp|mv|rm|sync|rb)|\S+ (create|delete|put|update)-)'
-            || '|mc (cp|mv|rm|mirror)\b'
-            || '|systemctl (start|stop|restart|enable|disable)\b'
-            || '|curl\b.*(-X ?(POST|PUT|PATCH|DELETE)\b|--data\b|-d\b))')
-        -- an MCP tool whose name says it writes
-        OR c.tool REGEXP '(?i)^mcp__.+__([a-z0-9]+_)*[a-z0-9]*?'
-            || '(send|create|update|edit|transition|delete|destructive|publish|write|post|add|upload|move|rename'
-            || '|schedule|reply|resolve|share|pin|copy|certify|batch)'
-    );
+        (c.tool = 'Bash' AND bash_change(c.text)) OR (c.tool GLOB 'mcp__*' AND mcp_change(c.tool, c.text)));
 
 -- What the user typed right after an interrupt or a rejected tool call, or that starts by pushing back.
 DROP VIEW IF EXISTS corrections;
