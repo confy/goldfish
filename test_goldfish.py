@@ -448,3 +448,95 @@ def test_schema_reapplied_only_when_changed(env, monkeypatch):
     assert not goldfish.connect().execute("SELECT 1 FROM sqlite_master WHERE name='memory'").fetchone()
     monkeypatch.setattr(goldfish, "SCHEMA", goldfish.SCHEMA + "\n")
     assert goldfish.connect().execute("SELECT 1 FROM sqlite_master WHERE name='memory'").fetchone()
+
+
+def tool(id, name, **args):
+    return {"type": "tool_use", "id": id, "name": name, "input": args}
+
+
+def results(*pairs):
+    content = [{"type": "tool_result", "tool_use_id": i, "content": text, "is_error": err} for i, text, err in pairs]
+    return user(content)
+
+
+def test_errors_and_actions(env):
+    calls = [
+        tool("t1", "Bash", command="kubectl -n web apply -f app.yaml"),
+        tool("t2", "Bash", command="kubectl get pods"),
+        tool("t3", "mcp__claude_ai_Slack__slack_send_message", channel="x"),
+        tool("t4", "mcp__claude_ai_Slack__slack_read_channel", channel="x"),
+        tool("t5", "Bash", command="cd ~/k && helm upgrade web ./chart"),
+        tool("t6", "mcp__claude_ai_Atlassian_MCP__transitionJiraIssue", key="GS-1"),
+    ]
+    rows = [("t1", "forbidden", True), ("t2", "ok", False), ("t3", "sent", False), ("t4", "msgs", None)]
+    write(env / "s1.jsonl", user("ship it"), assistant(*calls), results(*rows))
+    d = db()
+    assert d.execute("SELECT tool, call, result FROM errors").fetchall() == [
+        ("Bash", "command: kubectl -n web apply -f app.yaml", "forbidden")
+    ]
+    assert [r[0] for r in d.execute("SELECT call FROM actions ORDER BY id")] == [
+        "command: kubectl -n web apply -f app.yaml",
+        "channel: x",
+        "command: cd ~/k && helm upgrade web ./chart",
+        "key: GS-1",
+    ]
+
+
+def test_loaded_cost_and_last_used(env):
+    def attachment(**a):
+        return {"type": "attachment", "timestamp": iso(), "attachment": a}
+
+    write(
+        env / "s1.jsonl",
+        attachment(type="skill_listing", names=["am-infra", "aws-iam"], isInitial=True),
+        attachment(type="mcp_instructions_delta", addedNames=["claude.ai Slack"], removedNames=[]),
+        attachment(type="deferred_tools_delta", addedNames=["mcp__Meraki_Full_API__getDevice", "Monitor"]),
+        user("go"),
+        assistant(tool("t1", "Skill", skill="am-infra"), tool("t2", "mcp__claude_ai_Slack__slack_read_channel")),
+        {
+            "type": "cost-state",
+            "totalCostUSD": 1.5,
+            "modelUsage": {"a": {"outputTokens": 10}, "b": {"outputTokens": 5}},
+        },
+        {"type": "cost-state", "totalCostUSD": 2.5, "modelUsage": {"a": {"outputTokens": 20}}},
+    )
+    d = db()
+    assert d.execute("SELECT usd, output FROM cost WHERE session_id='s1'").fetchone() == (2.5, 20)
+    used = {(k, n): u is not None for k, n, _, u in d.execute("SELECT * FROM last_used")}
+    assert used == {
+        ("skill", "am-infra"): True,
+        ("skill", "aws-iam"): False,
+        ("mcp", "claude_ai_Slack"): True,
+        ("mcp", "Meraki_Full_API"): False,
+    }
+
+
+def test_corrections(env):
+    write(
+        env / "s1.jsonl",
+        user("deploy it"),
+        assistant(tool("t1", "Bash", command="kubectl apply -f x")),
+        results(("t1", "The user doesn't want to proceed with this tool use. The tool use was rejected", True)),
+        user("go through argocd instead"),
+        user("[Request interrupted by user]"),
+        user("smaller diff please"),
+        user("No, leave the README alone"),
+        user("looks good"),
+        user("<command-name>/usage</command-name>"),
+        user("[Request interrupted by user]"),
+        user("\n  <pasted_content>log</pasted_content>"),
+    )
+    assert [r[0] for r in db().execute("SELECT text FROM corrections ORDER BY id")] == [
+        "go through argocd instead",
+        "smaller diff please",
+        "No, leave the README alone",
+    ]
+
+
+def test_adds_error_column_to_old_db(env):
+    old = goldfish.sqlite3.connect(goldfish.DB)
+    old.execute(
+        "CREATE TABLE events(id INTEGER PRIMARY KEY, session_id TEXT, ts TEXT, role TEXT, kind TEXT, tool TEXT, text TEXT, ref TEXT)"
+    )
+    old.commit()
+    assert "error" in [r[1] for r in goldfish.connect().execute("PRAGMA table_info(events)")]

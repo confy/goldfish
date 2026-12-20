@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, offset INTEGER);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, parent TEXT, cwd TEXT, branch TEXT,
     title TEXT, last_prompt TEXT, started TEXT, ended TEXT);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, session_id TEXT, ts TEXT,
-    role TEXT, kind TEXT, tool TEXT, text TEXT, ref TEXT);
+    role TEXT, kind TEXT, tool TEXT, text TEXT, ref TEXT, error INTEGER);
 CREATE INDEX IF NOT EXISTS events_session ON events(session_id, id);
 CREATE INDEX IF NOT EXISTS events_ref ON events(ref);
 CREATE VIEW IF NOT EXISTS events_src AS SELECT id,
@@ -59,13 +59,61 @@ CREATE TABLE IF NOT EXISTS repos(cwd TEXT PRIMARY KEY, repo TEXT);
 CREATE TABLE IF NOT EXISTS ticket_mentions(session_id TEXT, key TEXT, ts TEXT, branch INTEGER,
     PRIMARY KEY(session_id, key));
 CREATE TABLE IF NOT EXISTS context(session_id TEXT PRIMARY KEY, first INTEGER, peak INTEGER);
+CREATE TABLE IF NOT EXISTS cost(session_id TEXT PRIMARY KEY, usd REAL, output INTEGER);
+CREATE TABLE IF NOT EXISTS loaded(session_id TEXT, ts TEXT, kind TEXT, name TEXT, PRIMARY KEY(session_id, kind, name));
 BEGIN IMMEDIATE;
+DROP VIEW IF EXISTS errors;
+CREATE VIEW errors AS
+    SELECT r.id, r.session_id, r.ts, s.cwd, c.tool, c.text AS call, r.text AS result
+    FROM events r JOIN sessions s ON s.id = r.session_id
+    LEFT JOIN events c ON c.ref = r.ref AND c.kind = 'tool_use'
+    WHERE r.kind = 'tool_result' AND r.error;
+DROP VIEW IF EXISTS actions;
+CREATE VIEW actions AS
+    SELECT c.id, c.session_id, c.ts, s.cwd, s.branch, c.tool, c.text AS call, r.text AS result, r.error
+    FROM events c JOIN sessions s ON s.id = c.session_id
+    LEFT JOIN events r ON r.ref = c.ref AND r.kind = 'tool_result'
+    WHERE c.kind = 'tool_use' AND (
+        (c.tool = 'Bash' AND c.text REGEXP '(^command: |&& |; |\| |\n|=\S+ |sudo )('
+            || 'git (-C \S+ )?(commit|push|tag)\b'
+            || '|kubectl( -\S+(=\S+| \S+)?)* (apply|create|delete|patch|replace|edit|scale|annotate|label|set|cordon|uncordon|drain|rollout (restart|undo))\b'
+            || '|helm (install|upgrade|uninstall|rollback|delete)\b'
+            || '|argocd app (sync|delete|rollback|set|create|terminate-op)\b'
+            || '|(terraform|tofu) (apply|destroy|import)\b'
+            || '|vault (write|delete|put|patch|kv (put|patch|delete|destroy|rollback))\b'
+            || '|docker (push|tag)\b'
+            || '|gh (pr|issue|release) (create|merge|close|comment|edit|delete)\b'
+            || '|aws (s3 (cp|mv|rm|sync|rb)|\S+ (create|delete|put|update)-)'
+            || '|mc (cp|mv|rm|mirror)\b'
+            || '|systemctl (start|stop|restart|enable|disable)\b'
+            || '|curl\b.*(-X ?(POST|PUT|PATCH|DELETE)\b|--data\b|-d\b))')
+        OR c.tool REGEXP '(?i)^mcp__.+__([a-z0-9]+_)*[a-z0-9]*?'
+            || '(send|create|update|edit|transition|delete|destructive|publish|write|post|add|upload|move|rename'
+            || '|schedule|reply|resolve|share|pin|copy|certify|batch)'
+    );
+DROP VIEW IF EXISTS corrections;
+CREATE VIEW corrections AS
+    SELECT id, session_id, ts, cwd, text, prev AS after FROM (
+        SELECT e.id, e.session_id, e.ts, s.cwd, e.role, e.kind, e.text, lag(e.text) OVER w AS prev
+        FROM events e JOIN sessions s ON s.id = e.session_id
+        WHERE s.parent IS NULL AND e.kind IN ('text', 'tool_result')
+        WINDOW w AS (PARTITION BY e.session_id ORDER BY e.id))
+    WHERE role = 'user' AND kind = 'text' AND ltrim(text, ' ' || char(9) || char(10)) NOT LIKE '<%'
+        AND text NOT LIKE '[Request interrupted%'
+        AND (prev LIKE '[Request interrupted%' OR prev LIKE 'The user doesn''t want to proceed%'
+            OR text REGEXP '(?i)^\W*(no|nope|don''t|do not|stop|wrong|not that|that''s not|actually|why did you|undo|revert)\b');
 DROP VIEW IF EXISTS usage;
 CREATE VIEW usage AS
     SELECT id, session_id, ts, tool, CASE
         WHEN tool GLOB 'mcp__*' THEN substr(tool, 6, instr(substr(tool, 6), '__') - 1)
         WHEN tool = 'Skill' THEN substr(rest, 1, instr(rest || char(10), char(10)) - 1) END AS source
     FROM (SELECT *, substr(text, instr(text, 'skill: ') + 7) AS rest FROM events WHERE kind = 'tool_use');
+DROP VIEW IF EXISTS last_used;
+CREATE VIEW last_used AS
+    SELECT l.kind, l.name, max(l.ts) AS loaded, u.ts AS used
+    FROM loaded l LEFT JOIN (SELECT source, max(ts) AS ts FROM usage WHERE source IS NOT NULL GROUP BY source) u
+        ON u.source = l.name
+    GROUP BY l.kind, l.name;
 DROP VIEW IF EXISTS outcomes;
 CREATE VIEW outcomes AS
     SELECT c.id, c.session_id, c.ts, s.cwd, s.branch, c.text AS command, r.text AS result
@@ -149,6 +197,11 @@ def connect():
     # DDL takes a write lock and costs ~20ms, so only rerun it when SCHEMA changes
     version = zlib.crc32(SCHEMA.encode()) >> 1
     if db.execute("PRAGMA user_version").fetchone()[0] != version:
+        db.execute("BEGIN IMMEDIATE")
+        columns = [r[1] for r in db.execute("PRAGMA table_info(events)")]
+        if columns and "error" not in columns:
+            db.execute("ALTER TABLE events ADD COLUMN error INTEGER")
+        db.execute("COMMIT")
         db.executescript(SCHEMA + f"PRAGMA user_version = {version};")
     return db
 
@@ -199,6 +252,14 @@ def ingest(db, sid, rec):
         db.execute("UPDATE sessions SET title=? WHERE id=?", (redact(rec.get("aiTitle")), sid))
     elif kind == "last-prompt":
         db.execute("UPDATE sessions SET last_prompt=? WHERE id=?", (redact(rec.get("lastPrompt")), sid))
+    elif kind == "cost-state":
+        output = sum(m.get("outputTokens") or 0 for m in (rec.get("modelUsage") or {}).values())
+        db.execute("INSERT OR REPLACE INTO cost VALUES (?, ?, ?)", (sid, rec.get("totalCostUSD"), output))
+    elif kind == "attachment":
+        db.executemany(
+            "INSERT OR IGNORE INTO loaded VALUES (?, ?, ?, ?)",
+            [(sid, rec.get("timestamp"), k, name) for k, name in loaded(rec.get("attachment") or {})],
+        )
     elif kind in ("user", "assistant") and not rec.get("isMeta"):
         ts = rec.get("timestamp")
         db.execute(
@@ -217,13 +278,13 @@ def ingest(db, sid, rec):
                 "INSERT INTO context VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET peak = max(peak, excluded.peak)",
                 (sid, tokens, tokens),
             )
-        for block, tool, text, ref in blocks(message):
+        for block, tool, text, ref, error in blocks(message):
             # a tool call without arguments still happened
             if not text.strip() and block != "tool_use":
                 continue
             db.execute(
-                "INSERT INTO events(session_id, ts, role, kind, tool, text, ref) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (sid, ts, kind, block, tool, redact(text), ref),
+                "INSERT INTO events(session_id, ts, role, kind, tool, text, ref, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (sid, ts, kind, block, tool, redact(text), ref, error),
             )
             if block in ("text", "tool_use"):
                 add_tickets(db, [(sid, ts, text)])
@@ -232,17 +293,30 @@ def ingest(db, sid, rec):
                     db.execute("INSERT INTO recalls VALUES (?, ?, ?)", (int(event_id), sid, ts))
 
 
+def loaded(attachment):
+    """Skills and MCP servers a session was given, MCP names spelled as in tool names (claude.ai Slack -> claude_ai_Slack)."""
+    t = attachment.get("type")
+    if t == "skill_listing":
+        return {("skill", n) for n in attachment.get("names") or []}
+    if t == "mcp_instructions_delta":
+        return {("mcp", re.sub(r"[. ]", "_", n)) for n in attachment.get("addedNames") or []}
+    if t == "deferred_tools_delta":
+        tools = (attachment.get("addedNames") or []) + (attachment.get("surfacedNames") or [])
+        return {("mcp", n.split("__")[1]) for n in tools if n.startswith("mcp__")}
+    return set()
+
+
 def blocks(message):
     content = message.get("content")
     if isinstance(content, str):
-        yield "text", None, content, None
+        yield "text", None, content, None, None
         return
     for b in content or []:
         t = b.get("type")
         if t == "text":
-            yield "text", None, b.get("text") or "", None
+            yield "text", None, b.get("text") or "", None, None
         elif t == "thinking":
-            yield "thinking", None, b.get("thinking") or "", None
+            yield "thinking", None, b.get("thinking") or "", None, None
         elif t == "tool_use":
             args = b.get("input") or {}
             yield (
@@ -250,6 +324,7 @@ def blocks(message):
                 b.get("name"),
                 "\n".join(f"{k}: {v if isinstance(v, str) else json.dumps(v)}" for k, v in args.items()),
                 b.get("id"),
+                None,
             )
         elif t == "tool_result":
             c = b.get("content")
@@ -258,6 +333,7 @@ def blocks(message):
                 None,
                 c if isinstance(c, str) else "\n".join(p.get("text", "") for p in c or [] if isinstance(p, dict)),
                 b.get("tool_use_id"),
+                1 if b.get("is_error") else None,
             )
 
 
