@@ -189,9 +189,10 @@ def search(db, args):
         "n": args.n,
         "current": current_session(),
     }
-    terms = args.query.split()
+    # a term with no word in it, like a bare *, quotes to a prefix of every token and takes minutes
+    terms = [t for t in args.query.split() if re.search(r"\w", t)]
     if not terms:
-        print("goldfish: empty query", file=sys.stderr)
+        print("goldfish: no words to search for", file=sys.stderr)
         return 2
     try:
         rows = db.execute(SEARCH, {**params, "q": args.query}).fetchall()

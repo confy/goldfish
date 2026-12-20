@@ -237,9 +237,10 @@ def test_search_falls_back_to_any_term(env, capsys):
 def test_search_rejects_bad_queries(env, capsys):
     write(env / "s1.jsonl", user("hello"))
     assert goldfish.main(["search", "  "]) == 2
-    assert "empty query" in capsys.readouterr().err
-    goldfish.main(["search", "* AND"])  # invalid FTS5, and quoted it matches nothing
-    assert capsys.readouterr().out == "no matches\n"
+    assert goldfish.main(["search", "*"]) == 2
+    assert "no words" in capsys.readouterr().err
+    goldfish.main(["search", "* hello"])  # invalid FTS5: retried as "hello", without an empty prefix
+    assert "[hello]" in capsys.readouterr().out
 
 
 def test_search_skips_goldfish_calls(env, capsys):
