@@ -2,49 +2,51 @@
 
 import argparse
 import json
-import lzma
 import math
 import os
 import re
 import sqlite3
-import subprocess
 import sys
 import time
 import zlib
 from collections import Counter
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
-DB = Path(os.environ.get("GOLDFISH_DB", "~/.local/share/goldfish/goldfish.db")).expanduser()
-PROJECTS = Path(os.environ.get("GOLDFISH_PROJECTS", "~/.claude/projects")).expanduser()
-OLD_DB = Path("~/.local/share/elephant/elephant.db").expanduser()
+# plain os.path, not pathlib: importing pathlib costs ~5ms per call
+DB = os.path.expanduser(os.environ.get("GOLDFISH_DB", "~/.local/share/goldfish/goldfish.db"))
+PROJECTS = os.path.expanduser(os.environ.get("GOLDFISH_PROJECTS", "~/.claude/projects"))
+OLD_DB = os.path.expanduser("~/.local/share/elephant/elephant.db")
 RECALL = re.compile(r"\b(?:goldfish|elephant) read (\d+)")
 TRUNCATE = 2000
 # seconds per call spent archiving transcripts indexed before goldfish kept raw lines
 ARCHIVE_SECONDS = 2
 IDLE = 86400
+# one lookbehind, not \b per branch: a leading \b stops re from skipping to candidate first letters, 6x slower
 TOKEN = re.compile(
     r"-----BEGIN[A-Z ]*PRIVATE KEY-----.*?(?:-----END[A-Z ]*PRIVATE KEY-----|\Z)"
-    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
-    r"|\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_\w{60,}|\bglpat-[\w-]{20,}"
-    r"|\bxox[abposr]-[A-Za-z0-9-]{10,}"
-    r"|\bsk-[\w-]{32,}"
-    r"|\bAT(?:ATT|BB)[\w=-]{20,}"
-    r"|\bhv[sbr]\.[\w-]{20,}"
-    r"|\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}"
-    r"|\bAIza[\w-]{35}"
-    r"|\b[rs]k_live_[0-9A-Za-z]{20,}",
+    r"|(?<!\w)(?:(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_\w{60,}|glpat-[\w-]{20,}"
+    r"|xox[abposr]-[A-Za-z0-9-]{10,}"
+    r"|sk-[\w-]{32,}"
+    r"|AT(?:ATT|BB)[\w=-]{20,}"
+    r"|hv[sbr]\.[\w-]{20,}"
+    r"|eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}"
+    r"|AIza[\w-]{35}"
+    r"|[rs]k_live_[0-9A-Za-z]{20,})",
     re.S,
 )
 KEYED = re.compile(
-    r"(?i)(\b(?:bearer\s+|[\w.-]*(?:password|passwd|secret|token|api_?key|access_?key|credential)s?\b[\"']?\s*[=:]\s*[\"']?))"
+    r"(?i)(\bbearer\s+|(?:password|passwd|secret|token|api_?key|access_?key|credential)s?\b[\"']?\s*[=:]\s*[\"']?)"
     r"([\w+/=.~-]{16,})"
 )
+# every KEYED match contains one of these lowercased; (?i) scanning is slow and few texts have any
+KEYWORDS = ("bearer", "passw", "secret", "token", "key", "credential")
 # not after a dash or $( or before .digit, so TCB-SDK-1.0.0, awk's $(NF-1) and JP-6.2 aren't keys
 TICKET = re.compile(r"(?<![\w-])(?<!\$\()[A-Z]{2,10}-[1-9][0-9]{0,5}\b(?!\.\d)")
 URL_CREDS = re.compile(r"(\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)([^/\s:@$<*{][^/\s@]{2,})(@)")
 
 SCHEMA = r"""
+PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, offset INTEGER);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, parent TEXT, cwd TEXT, branch TEXT,
     title TEXT, last_prompt TEXT, started TEXT, ended TEXT);
@@ -177,8 +179,10 @@ def redact(text):
     if not text:
         return text
     text = TOKEN.sub("[REDACTED]", text)
-    text = KEYED.sub(lambda m: m[1] + "[REDACTED]" if secret_like(m[2]) else m[0], text)
-    return URL_CREDS.sub(r"\1[REDACTED]\3", text)
+    lower = text.lower()
+    if any(k in lower for k in KEYWORDS):
+        text = KEYED.sub(lambda m: m[1] + "[REDACTED]" if secret_like(m[2]) else m[0], text)
+    return URL_CREDS.sub(r"\1[REDACTED]\3", text) if "://" in text else text
 
 
 def add_tickets(db, rows, branch=0):
@@ -195,13 +199,21 @@ def regexp(pattern, value):
 
 
 def connect():
-    DB.parent.mkdir(parents=True, exist_ok=True)
+    db_path, old = os.fspath(DB), os.fspath(OLD_DB)
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
     # shortcut: one-time move from the old elephant name, drop once users have moved
-    if not DB.exists() and OLD_DB.exists():
-        for f in OLD_DB.parent.glob(OLD_DB.name + "*"):
-            f.rename(DB.with_name(DB.name + f.name.removeprefix(OLD_DB.name)))
-    DB.touch(mode=0o600, exist_ok=True)
+    if not os.path.exists(db_path) and os.path.exists(old):
+        for name in os.listdir(os.path.dirname(old)):
+            if name.startswith(os.path.basename(old)):
+                suffix = name.removeprefix(os.path.basename(old))
+                os.rename(os.path.join(os.path.dirname(old), name), db_path + suffix)
+    os.close(os.open(db_path, os.O_CREAT | os.O_WRONLY, 0o600))
     db = sqlite3.connect(DB, timeout=30, isolation_level=None)
+    # with WAL, a crash can lose only the last sync, and its offset with it, so the next call redoes it
+    db.execute("PRAGMA synchronous=NORMAL")
+    # keep the WAL at exit: the checkpoint on close costs two fsyncs, ~20ms on btrfs; SQLite checkpoints at 4MB anyway
+    if hasattr(db, "setconfig"):
+        db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
     db.create_function("regexp", 2, regexp, deterministic=True)
     db.create_function("ln", 1, math.log, deterministic=True)
     # DDL takes a write lock and costs ~20ms, so only rerun it when SCHEMA changes
@@ -217,12 +229,28 @@ def connect():
 
 
 def transcripts():
-    yield from sorted(PROJECTS.glob("*/*.jsonl"))
-    yield from sorted(PROJECTS.glob("*/*/subagents/*.jsonl"))
+    """<project>/<session>.jsonl, then <project>/<session>/subagents/*.jsonl. os.scandir: glob costs ~13ms per call."""
+    mains, subs = [], []
+    try:
+        projects = [e.path for e in os.scandir(PROJECTS) if e.is_dir()]
+    except FileNotFoundError:
+        return []
+    for project in projects:
+        for e in os.scandir(project):
+            if e.name.endswith(".jsonl") and e.is_file():
+                mains.append(e.path)
+            elif e.is_dir():
+                try:
+                    subs += [s.path for s in os.scandir(os.path.join(e.path, "subagents")) if s.name.endswith(".jsonl")]
+                except (FileNotFoundError, NotADirectoryError):
+                    pass
+    return sorted(mains) + sorted(subs)
 
 
 def session_of(path):
-    return path.stem, path.parent.parent.name if path.parent.name == "subagents" else None
+    parent = os.path.dirname(path)
+    sid = os.path.splitext(os.path.basename(path))[0]
+    return sid, os.path.basename(os.path.dirname(parent)) if os.path.basename(parent) == "subagents" else None
 
 
 def read_records(path, start, end):
@@ -248,15 +276,19 @@ def scrub(value):
     return value
 
 
-def archive(db, path, offset, records):
+def archive(db, path, offset, records, preset=6):
     """Keep the lines themselves, redacted, so a later parser can re-derive everything (goldfish rebuild)."""
     if records:
+        import lzma
+
         data = "\n".join(json.dumps(scrub(r), ensure_ascii=False) for r in records).encode()
-        db.execute("INSERT OR REPLACE INTO raw VALUES (?, ?, ?)", (path, offset, lzma.compress(data)))
+        db.execute("INSERT OR REPLACE INTO raw VALUES (?, ?, ?)", (path, offset, lzma.compress(data, preset=preset)))
 
 
 def compact(db, path):
     """One blob per finished transcript: small per-sync chunks compress poorly."""
+    import lzma
+
     db.execute("BEGIN IMMEDIATE")
     rows = db.execute("SELECT data FROM raw WHERE path=? ORDER BY offset", (path,)).fetchall()
     if len(rows) > 1:
@@ -270,14 +302,14 @@ def sync(db, budget=None):
     known = dict(db.execute("SELECT path, offset FROM files"))
     chunks = dict(db.execute("SELECT path, count(*) FROM raw GROUP BY path"))
     deadline = time.monotonic() + (ARCHIVE_SECONDS if budget is None else budget)
-    for path in transcripts():
-        p, stat = str(path), path.stat()
+    for p in transcripts():
+        stat = os.stat(p)
         size = stat.st_size
         if size == known.get(p):
             if p not in chunks and time.monotonic() < deadline:
                 db.execute("BEGIN IMMEDIATE")
                 if not db.execute("SELECT 1 FROM raw WHERE path=?", (p,)).fetchone():
-                    archive(db, p, 0, read_records(path, 0, size))
+                    archive(db, p, 0, read_records(p, 0, size))
                 db.execute("COMMIT")
             elif chunks.get(p, 0) > 1 and time.time() - stat.st_mtime > IDLE:
                 compact(db, p)
@@ -287,25 +319,26 @@ def sync(db, budget=None):
         row = db.execute("SELECT offset FROM files WHERE path=?", (p,)).fetchone()
         offset = row[0] if row else 0
         if size < offset:
-            print(f"goldfish: {path} shrank, skipping", file=sys.stderr)
+            print(f"goldfish: {p} shrank, skipping", file=sys.stderr)
         if size <= offset:
             db.execute("COMMIT")
             continue
         if offset and not db.execute("SELECT 1 FROM raw WHERE path=?", (p,)).fetchone():
-            archive(db, p, 0, read_records(path, 0, offset))
-        with open(path, "rb") as f:
+            archive(db, p, 0, read_records(p, 0, offset))
+        with open(p, "rb") as f:
             f.seek(offset)
             data = f.read(size - offset)
         end = data.rfind(b"\n") + 1
-        sid, parent = session_of(path)
+        sid, parent = session_of(p)
         db.execute("INSERT OR IGNORE INTO sessions(id, parent) VALUES (?, ?)", (sid, parent))
-        records = read_records(path, offset, offset + end)
+        records = read_records(p, offset, offset + end)
         for rec in records:
             try:
                 ingest(db, sid, rec)
             except (AttributeError, TypeError):
                 pass
-        archive(db, p, offset, records)
+        # preset 6 costs ~12ms a call; appended chunks are recompressed at 6 by compact() once idle
+        archive(db, p, offset, records, preset=0 if offset else 6)
         db.execute("INSERT OR REPLACE INTO files VALUES (?, ?)", (p, offset + end))
         db.execute("COMMIT")
     new = db.execute(
@@ -411,7 +444,7 @@ def day(ts):
 
 
 def home(path):
-    return (path or "").replace(str(Path.home()), "~", 1)
+    return (path or "").replace(os.path.expanduser("~"), "~", 1)
 
 
 def oneline(text, n):
@@ -420,6 +453,8 @@ def oneline(text, n):
 
 
 def git(cwd, *args):
+    import subprocess
+
     try:
         return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=2).stdout.strip()
     except (OSError, subprocess.SubprocessError):
@@ -432,7 +467,7 @@ def repo_of(cwd):
     if url:
         return "/".join(url.removesuffix(".git").replace(":", "/").split("/")[-2:])
     common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    return str(Path(common).parent) if common else None
+    return os.path.dirname(common) if common else None
 
 
 def cmd_digest(db, args):
@@ -557,6 +592,8 @@ def cmd_read(db, args):
 
 def cmd_rebuild(db, args):
     """Re-derive every archived session with today's parser. Sessions with no archive keep their rows."""
+    import lzma
+
     sync(db, budget=math.inf)
     db.execute("BEGIN IMMEDIATE")
     before = db.execute("SELECT count(*) FROM events").fetchone()[0]
@@ -565,10 +602,10 @@ def cmd_rebuild(db, args):
     # a moved or copied transcript keeps its session id, so one id can have several paths: the longest has it all
     longest = {}
     for (p,) in db.execute("SELECT path FROM files WHERE path IN (SELECT path FROM raw) ORDER BY offset"):
-        longest[session_of(Path(p))[0]] = p
+        longest[session_of(p)[0]] = p
     remap, gone, paths = {}, set(), list(longest.values())
     for p in paths:
-        sid, parent = session_of(Path(p))
+        sid, parent = session_of(p)
         old = db.execute(key, (sid,)).fetchall()
         for table in ("events", "ticket_mentions", "context", "cost", "loaded"):
             db.execute(f"DELETE FROM {table} WHERE session_id=?", (sid,))
@@ -599,7 +636,9 @@ def cmd_rebuild(db, args):
 
 
 def cmd_sql(db, args):
-    ro = sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)
+    from pathlib import Path
+
+    ro = sqlite3.connect(Path(DB).absolute().as_uri() + "?mode=ro", uri=True)
     ro.create_function("regexp", 2, regexp, deterministic=True)
     ro.execute("PRAGMA query_only=ON")
     try:

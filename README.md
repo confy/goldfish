@@ -45,7 +45,7 @@ goldfish rebuild                         # re-derive every session after an upgr
 
 ## Data
 
-The database is at `~/.local/share/goldfish/goldfish.db`. Set `GOLDFISH_DB` to move it. Goldfish never deletes sessions from it.
+The database is at `~/.local/share/goldfish/goldfish.db`. Set `GOLDFISH_DB` to move it. Goldfish never deletes sessions from it. It runs in WAL mode, so recent writes sit in `goldfish.db-wal`: back it up with `sqlite3 goldfish.db '.backup goldfish.bak'`, not by copying the one file.
 
 Claude Code deletes transcripts after 30 days, so goldfish also keeps every transcript line, lzma-compressed (about 7x), with the same redaction applied to every string. When a new goldfish version parses something it used to drop, `goldfish rebuild` re-derives every session from those lines and points `goldfish read` ids from earlier sessions at the rebuilt events. It takes a few minutes and locks the database meanwhile. Sessions indexed before goldfish kept lines, and whose transcripts are gone, keep their rows as they are. Transcripts indexed by an older goldfish are archived a few seconds' worth per call, so the first rebuild after an upgrade archives whatever is left first.
 

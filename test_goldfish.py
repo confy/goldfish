@@ -1,5 +1,6 @@
 import io
 import json
+import lzma
 import os
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import UTC, datetime, timedelta
@@ -423,6 +424,26 @@ def test_redact(text, want):
 
 
 @pytest.mark.parametrize(
+    "token",
+    [
+        "ASIA" + "IOSFODNN7EXAMPLE",
+        "github_pat_" + "a1B2c" * 13,
+        "glpat-" + "a1B2c" * 5,
+        "xoxb-" + "1234-abcdEF",
+        "sk-" + "a1B2" * 9,
+        "ATATT" + "a1B2c" * 5,
+        "hvs." + "a1B2c" * 5,
+        "eyJ" + "hbGciOiJIUz" + ".eyJ" + "zdWIiOiIxMj" + "." + "a1B2c" * 3,
+        "AIza" + "a1B2c" * 7,
+        "rk_live_" + "a1B2c" * 5,
+    ],
+)
+def test_redact_every_token_format(token):
+    assert goldfish.redact(f"({token})") == "([REDACTED])"
+    assert goldfish.redact(f"x{token}") == f"x{token}"
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "token_env=DEPLOY_TOKEN_NAME",
@@ -545,7 +566,7 @@ def test_adds_error_column_to_old_db(env):
 
 def raw_lines(d, path):
     rows = d.execute("SELECT data FROM raw WHERE path=? ORDER BY offset", (str(path),)).fetchall()
-    return b"\n".join(goldfish.lzma.decompress(r[0]) for r in rows).decode().splitlines()
+    return b"\n".join(lzma.decompress(r[0]) for r in rows).decode().splitlines()
 
 
 def test_archive_is_redacted(env):

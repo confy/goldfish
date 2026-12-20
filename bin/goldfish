@@ -6,4 +6,7 @@ if [ ! -x "$py" ]; then
   py=$(python3 -c 'import sys; print(sys.executable)') || exit 1
   mkdir -p "${cache%/*}" && echo "$py" >"$cache"
 fi
-exec "$py" "${0%/*}/../goldfish.py" "$@"
+# import rather than run the file, so the compiled .pyc is reused (~12ms); -S skips site-packages (~20ms),
+# goldfish is stdlib only; -I keeps the cwd off sys.path
+exec "$py" -I -S -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); import goldfish; sys.exit(goldfish.main())' \
+  "${0%/*}/.." "$@"
