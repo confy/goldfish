@@ -1,5 +1,6 @@
 import io
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import UTC, datetime, timedelta
 
@@ -540,3 +541,59 @@ def test_adds_error_column_to_old_db(env):
     )
     old.commit()
     assert "error" in [r[1] for r in goldfish.connect().execute("PRAGMA table_info(events)")]
+
+
+def raw_lines(d, path):
+    rows = d.execute("SELECT data FROM raw WHERE path=? ORDER BY offset", (str(path),)).fetchall()
+    return b"\n".join(goldfish.lzma.decompress(r[0]) for r in rows).decode().splitlines()
+
+
+def test_archive_is_redacted(env):
+    secret = "ghp_" + "a1B2c3D4e5" * 4
+    write(env / "s1.jsonl", user(f"push with {secret}"), {"type": "api-request", "body": {"auth": secret}})
+    lines = raw_lines(db(), env / "s1.jsonl")
+    assert len(lines) == 2 and secret not in "".join(lines) and lines[0].count("[REDACTED]") == 1
+
+
+def test_archive_backfills_then_compacts(env, monkeypatch):
+    path = env / "s1.jsonl"
+    write(path, user("one"))
+    d = db()
+    d.execute("DELETE FROM raw")
+    monkeypatch.setattr(goldfish, "ARCHIVE_SECONDS", 0)
+    goldfish.sync(d)
+    assert raw_lines(d, path) == []
+    monkeypatch.setattr(goldfish, "ARCHIVE_SECONDS", 2)
+    goldfish.sync(d)
+    write(path, user("two"), mode="a")
+    goldfish.sync(d)
+    assert d.execute("SELECT count(*) FROM raw").fetchone()[0] == 2
+    os.utime(path, (0, 0))
+    goldfish.sync(d)
+    assert d.execute("SELECT offset FROM raw").fetchall() == [(0,)]
+    assert [json.loads(line)["message"]["content"] for line in raw_lines(d, path)] == ["one", "two"]
+
+
+def test_rebuild_rederives_and_keeps_recalls(env, capsys):
+    write(env / "s1.jsonl", user("the flaky test is a race"), assistant({"type": "text", "text": "fixed it"}))
+    d = db()
+    target = d.execute("SELECT id FROM events WHERE text='fixed it'").fetchone()[0]
+    write(env / "s2.jsonl", user("what was the fix"), assistant(bash(f"goldfish read {target}")))
+    write(env / "gone.jsonl", user("transcript Claude Code already deleted"))
+    # Claude Code moved s1 to another project dir and kept writing: sync ingests both copies
+    write(env.parent / "-work-b" / "s1.jsonl", *[json.loads(x) for x in (env / "s1.jsonl").read_text().splitlines()])
+    write(env.parent / "-work-b" / "s1.jsonl", user("after the move"), mode="a")
+    goldfish.sync(d)
+    d.execute("DELETE FROM raw WHERE path LIKE '%gone.jsonl'")
+    (env / "gone.jsonl").unlink()
+    # stands in for a parser that used to drop this event
+    d.execute("DELETE FROM events WHERE text='the flaky test is a race'")
+    goldfish.cmd_rebuild(d, None)
+    texts = [r[0] for r in d.execute("SELECT text FROM events WHERE session_id='s1' ORDER BY id")]
+    assert texts == ["the flaky test is a race", "fixed it", "after the move"]
+    assert d.execute("SELECT count(*) FROM events WHERE session_id='gone'").fetchone()[0] == 1
+    assert d.execute(
+        "SELECT e.text FROM recalls r JOIN events e ON e.id = r.event_id WHERE r.session_id='s2'"
+    ).fetchall() == [("fixed it",)]
+    assert d.execute("SELECT count(*) FROM events_fts WHERE events_fts MATCH 'flaky'").fetchone()[0] == 1
+    assert "rebuilt 2 sessions" in capsys.readouterr().out

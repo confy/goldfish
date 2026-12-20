@@ -2,12 +2,14 @@
 
 import argparse
 import json
+import lzma
 import math
 import os
 import re
 import sqlite3
 import subprocess
 import sys
+import time
 import zlib
 from collections import Counter
 from datetime import UTC, datetime, timedelta
@@ -18,6 +20,9 @@ PROJECTS = Path(os.environ.get("GOLDFISH_PROJECTS", "~/.claude/projects")).expan
 OLD_DB = Path("~/.local/share/elephant/elephant.db").expanduser()
 RECALL = re.compile(r"\b(?:goldfish|elephant) read (\d+)")
 TRUNCATE = 2000
+# seconds per call spent archiving transcripts indexed before goldfish kept raw lines
+ARCHIVE_SECONDS = 2
+IDLE = 86400
 TOKEN = re.compile(
     r"-----BEGIN[A-Z ]*PRIVATE KEY-----.*?(?:-----END[A-Z ]*PRIVATE KEY-----|\Z)"
     r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
@@ -54,6 +59,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(prose, tool, content='e
 CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
     INSERT INTO events_fts(rowid, prose, tool) SELECT id, prose, tool FROM events_src WHERE id = new.id;
 END;
+CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
+    INSERT INTO events_fts(events_fts, rowid, prose, tool) VALUES ('delete', old.id,
+        iif(old.kind LIKE 'tool%', NULL, old.text), iif(old.kind LIKE 'tool%', old.text, NULL));
+END;
+CREATE TABLE IF NOT EXISTS raw(path TEXT, offset INTEGER, data BLOB, PRIMARY KEY(path, offset));
 CREATE TABLE IF NOT EXISTS recalls(event_id INTEGER, session_id TEXT, ts TEXT);
 CREATE TABLE IF NOT EXISTS repos(cwd TEXT PRIMARY KEY, repo TEXT);
 CREATE TABLE IF NOT EXISTS ticket_mentions(session_id TEXT, key TEXT, ts TEXT, branch INTEGER,
@@ -211,33 +221,92 @@ def transcripts():
     yield from sorted(PROJECTS.glob("*/*/subagents/*.jsonl"))
 
 
-def sync(db):
+def session_of(path):
+    return path.stem, path.parent.parent.name if path.parent.name == "subagents" else None
+
+
+def read_records(path, start, end):
+    with open(path, "rb") as f:
+        f.seek(start)
+        data = f.read(end - start)
+    records = []
+    for line in data.splitlines():
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass
+    return records
+
+
+def scrub(value):
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [scrub(v) for v in value]
+    if isinstance(value, dict):
+        return {k: scrub(v) for k, v in value.items()}
+    return value
+
+
+def archive(db, path, offset, records):
+    """Keep the lines themselves, redacted, so a later parser can re-derive everything (goldfish rebuild)."""
+    if records:
+        data = "\n".join(json.dumps(scrub(r), ensure_ascii=False) for r in records).encode()
+        db.execute("INSERT OR REPLACE INTO raw VALUES (?, ?, ?)", (path, offset, lzma.compress(data)))
+
+
+def compact(db, path):
+    """One blob per finished transcript: small per-sync chunks compress poorly."""
+    db.execute("BEGIN IMMEDIATE")
+    rows = db.execute("SELECT data FROM raw WHERE path=? ORDER BY offset", (path,)).fetchall()
+    if len(rows) > 1:
+        data = b"\n".join(lzma.decompress(d) for (d,) in rows)
+        db.execute("DELETE FROM raw WHERE path=?", (path,))
+        db.execute("INSERT INTO raw VALUES (?, 0, ?)", (path, lzma.compress(data)))
+    db.execute("COMMIT")
+
+
+def sync(db, budget=None):
     known = dict(db.execute("SELECT path, offset FROM files"))
+    chunks = dict(db.execute("SELECT path, count(*) FROM raw GROUP BY path"))
+    deadline = time.monotonic() + (ARCHIVE_SECONDS if budget is None else budget)
     for path in transcripts():
-        size = path.stat().st_size
-        if size == known.get(str(path)):
+        p, stat = str(path), path.stat()
+        size = stat.st_size
+        if size == known.get(p):
+            if p not in chunks and time.monotonic() < deadline:
+                db.execute("BEGIN IMMEDIATE")
+                if not db.execute("SELECT 1 FROM raw WHERE path=?", (p,)).fetchone():
+                    archive(db, p, 0, read_records(path, 0, size))
+                db.execute("COMMIT")
+            elif chunks.get(p, 0) > 1 and time.time() - stat.st_mtime > IDLE:
+                compact(db, p)
             continue
         # IMMEDIATE so two concurrent syncs can't both read the same offset and insert twice
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT offset FROM files WHERE path=?", (str(path),)).fetchone()
+        row = db.execute("SELECT offset FROM files WHERE path=?", (p,)).fetchone()
         offset = row[0] if row else 0
         if size < offset:
             print(f"goldfish: {path} shrank, skipping", file=sys.stderr)
         if size <= offset:
             db.execute("COMMIT")
             continue
+        if offset and not db.execute("SELECT 1 FROM raw WHERE path=?", (p,)).fetchone():
+            archive(db, p, 0, read_records(path, 0, offset))
         with open(path, "rb") as f:
             f.seek(offset)
             data = f.read(size - offset)
         end = data.rfind(b"\n") + 1
-        sid, parent = path.stem, path.parent.parent.name if path.parent.name == "subagents" else None
+        sid, parent = session_of(path)
         db.execute("INSERT OR IGNORE INTO sessions(id, parent) VALUES (?, ?)", (sid, parent))
-        for line in data[:end].splitlines():
+        records = read_records(path, offset, offset + end)
+        for rec in records:
             try:
-                ingest(db, sid, json.loads(line))
-            except (json.JSONDecodeError, AttributeError, TypeError):
+                ingest(db, sid, rec)
+            except (AttributeError, TypeError):
                 pass
-        db.execute("INSERT OR REPLACE INTO files VALUES (?, ?)", (str(path), offset + end))
+        archive(db, p, offset, records)
+        db.execute("INSERT OR REPLACE INTO files VALUES (?, ?)", (p, offset + end))
         db.execute("COMMIT")
     new = db.execute(
         "SELECT DISTINCT cwd FROM sessions WHERE cwd IS NOT NULL AND cwd NOT IN (SELECT cwd FROM repos)"
@@ -486,6 +555,49 @@ def cmd_read(db, args):
         print(f"{mark} {event_id} {ts} {role}/{kind}{f' ({tool})' if tool else ''}\n{text}")
 
 
+def cmd_rebuild(db, args):
+    """Re-derive every archived session with today's parser. Sessions with no archive keep their rows."""
+    sync(db, budget=math.inf)
+    db.execute("BEGIN IMMEDIATE")
+    before = db.execute("SELECT count(*) FROM events").fetchone()[0]
+    last_recall = db.execute("SELECT coalesce(max(rowid), 0) FROM recalls").fetchone()[0]
+    key = "SELECT id, ts, kind, ref, text FROM events WHERE session_id=?"
+    # a moved or copied transcript keeps its session id, so one id can have several paths: the longest has it all
+    longest = {}
+    for (p,) in db.execute("SELECT path FROM files WHERE path IN (SELECT path FROM raw) ORDER BY offset"):
+        longest[session_of(Path(p))[0]] = p
+    remap, gone, paths = {}, set(), list(longest.values())
+    for p in paths:
+        sid, parent = session_of(Path(p))
+        old = db.execute(key, (sid,)).fetchall()
+        for table in ("events", "ticket_mentions", "context", "cost", "loaded"):
+            db.execute(f"DELETE FROM {table} WHERE session_id=?", (sid,))
+        db.execute("DELETE FROM sessions WHERE id=?", (sid,))
+        db.execute("INSERT INTO sessions(id, parent) VALUES (?, ?)", (sid, parent))
+        for (data,) in db.execute("SELECT data FROM raw WHERE path=? ORDER BY offset", (p,)).fetchall():
+            for line in lzma.decompress(data).splitlines():
+                try:
+                    ingest(db, sid, json.loads(line))
+                except (json.JSONDecodeError, AttributeError, TypeError):
+                    pass
+        new = {r[1:]: r[0] for r in db.execute(key, (sid,))}
+        remap.update((r[0], new[r[1:]]) for r in old if r[1:] in new)
+        gone.update(r[0] for r in old if r[1:] not in new)
+    # recalls hold ids as agents typed them; keep the originals and point them at the new events
+    db.execute("DELETE FROM recalls WHERE rowid > ?", (last_recall,))
+    db.execute("CREATE TEMP TABLE remap(old INTEGER PRIMARY KEY, new INTEGER)")
+    db.executemany("INSERT INTO remap VALUES (?, ?)", remap.items())
+    db.executemany("DELETE FROM recalls WHERE event_id=?", [(i,) for i in gone])
+    db.execute(
+        "UPDATE recalls SET event_id = (SELECT new FROM remap WHERE old = event_id)"
+        " WHERE event_id IN (SELECT old FROM remap)"
+    )
+    db.execute("DROP TABLE remap")
+    after = db.execute("SELECT count(*) FROM events").fetchone()[0]
+    db.execute("COMMIT")
+    print(f"rebuilt {len(paths)} sessions from their archive: {before} events before, {after} now")
+
+
 def cmd_sql(db, args):
     ro = sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)
     ro.create_function("regexp", 2, regexp, deterministic=True)
@@ -523,6 +635,7 @@ def main(argv=None):
     s.add_argument("-b", type=int, default=5, help="events before")
     s.add_argument("-a", type=int, default=15, help="events after")
     s.add_argument("--full", action="store_true")
+    sub.add_parser("rebuild", help="re-derive every archived session with the current parser")
     s = sub.add_parser("sql", help="read-only SQL")
     s.add_argument("query")
     args = p.parse_args(argv)

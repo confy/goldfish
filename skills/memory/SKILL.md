@@ -14,6 +14,7 @@ goldfish search QUERY [-p CWD_OR_REPO] [-k text|thinking|tool_use|tool_result] [
 goldfish read ID [-b 5] [-a 15] [--full]
 goldfish sessions [-p CWD_OR_REPO] [-n 20]
 goldfish sql "SELECT ..."
+goldfish rebuild   # re-derive every session from the kept transcript lines, after a goldfish upgrade
 ```
 
 - Start with `search`, then `read` the ids that look right. `read` shows the events around an id in the same session.
@@ -54,6 +55,7 @@ last_used(kind, name, loaded, used)                  -- view: last session given
 actions(id, session_id, ts, cwd, branch, tool, call, result, error)  -- view: calls that change something + output
 errors(id, session_id, ts, cwd, tool, call, result)  -- view: failed tool calls + output
 corrections(id, session_id, ts, cwd, text, after)    -- view: user pushback, after = the interrupt or rejection before it
+raw(path, offset, data)                              -- the transcript lines, lzma-compressed and redacted; rebuild reads them
 ```
 
 Timestamps are ISO 8601 UTC strings.

@@ -38,6 +38,7 @@ goldfish search "flaky test" -p myrepo   # best hit per session
 goldfish read 14831                      # events around a hit
 goldfish sessions -p myrepo              # session titles, newest first
 goldfish sql "SELECT * FROM outcomes"    # read-only SQL
+goldfish rebuild                         # re-derive every session after an upgrade
 ```
 
 [skills/memory/SKILL.md](skills/memory/SKILL.md) lists every flag and the schema.
@@ -45,6 +46,8 @@ goldfish sql "SELECT * FROM outcomes"    # read-only SQL
 ## Data
 
 The database is at `~/.local/share/goldfish/goldfish.db`. Set `GOLDFISH_DB` to move it. Goldfish never deletes sessions from it.
+
+Claude Code deletes transcripts after 30 days, so goldfish also keeps every transcript line, lzma-compressed (about 7x), with the same redaction applied to every string. When a new goldfish version parses something it used to drop, `goldfish rebuild` re-derives every session from those lines and points `goldfish read` ids from earlier sessions at the rebuilt events. It takes a few minutes and locks the database meanwhile. Sessions indexed before goldfish kept lines, and whose transcripts are gone, keep their rows as they are. Transcripts indexed by an older goldfish are archived a few seconds' worth per call, so the first rebuild after an upgrade archives whatever is left first.
 
 Known token formats (private keys, AWS, GitHub, GitLab, Slack, Atlassian, Vault, OpenAI, Google, Stripe, JWTs), URL passwords and high-entropy `token=`/`password=` values are redacted on ingest. Anything else a tool printed is stored as is, so treat the database like your shell history.
 
