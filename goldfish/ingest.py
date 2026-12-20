@@ -50,12 +50,14 @@ def add_record(db, session_id, rec):
 
 
 def add_message(db, session_id, rec):
-    role, ts, branch = rec["type"], rec.get("timestamp"), rec.get("gitBranch") or None
+    role, ts, cwd = rec["type"], rec.get("timestamp"), rec.get("cwd")
+    # HEAD is a detached checkout or no repo at all
+    branch = rec.get("gitBranch") if rec.get("gitBranch") not in (None, "", "HEAD") else None
     message = rec.get("message") or {}
     db.execute(
         "UPDATE sessions SET cwd=coalesce(?, cwd), branch=coalesce(?, branch),"
         " started=coalesce(started, ?), ended=coalesce(?, ended) WHERE id=?",
-        (rec.get("cwd"), branch, ts, ts, session_id),
+        (cwd, branch, ts, ts, session_id),
     )
     add_tickets(db, session_id, ts, branch, from_branch=True)
     if role == "assistant":
@@ -66,8 +68,9 @@ def add_message(db, session_id, rec):
             continue
         by = "system" if role == "user" and kind == "text" and is_harness(text) else role
         db.execute(
-            "INSERT INTO events(session_id, ts, role, kind, tool, text, ref, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (session_id, ts, by, kind, tool, redact(text), ref, error),
+            "INSERT INTO events(session_id, ts, role, kind, tool, text, ref, error, cwd, branch)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (session_id, ts, by, kind, tool, redact(text), ref, error, cwd, branch),
         )
         if kind in ("text", "tool_use"):
             add_tickets(db, session_id, ts, text)

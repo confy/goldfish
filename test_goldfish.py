@@ -399,6 +399,34 @@ def test_outcomes_pair_parallel_calls(env):
     ]
 
 
+def test_outcomes_forms_cwd_and_branch(env):
+    git = lambda ref, cmd: tool(ref, "Bash", command=cmd)
+    listing = [
+        "git tag -l 'v*'",
+        "git tag | grep v1",
+        "git tag --sort=-creatordate | head",
+        "echo $(git tag --points-at HEAD)",
+        "git push --dry-run origin main",
+        "git stash push -m wip",
+    ]
+    write(
+        env / "s1.jsonl",
+        user("ship it", cwd="/home", branch="HEAD"),
+        assistant(git("t1", "MSG_FROM_USER=1 git -c submodule.recurse=false commit -q -m x"), cwd="/work/a"),
+        assistant(git("t2", "for r in a b; do git -C $r push origin main; done"), cwd="/work/b", branch="HEAD"),
+        results(("t2", "To host:org/b.git\n   92d7b1c..1ab1939  main -> main", False)),
+        assistant(git("t3", "git tag -a v1 -m x && git commit -m y"), cwd="/work/a", branch="HEAD"),
+        results(("t3", "[GS-12-fix abc1234] y", False)),
+        assistant(*[git(f"n{i}", cmd) for i, cmd in enumerate(listing)], cwd="/work/a"),
+        user("done", cwd="/elsewhere", branch="other"),
+    )
+    assert db().execute("SELECT substr(command, 10), cwd, branch FROM outcomes ORDER BY id").fetchall() == [
+        ("MSG_FROM_USER=1 git -c submodule.recurse=false commit -q -m x", "/work/a", "feat"),
+        ("for r in a b; do git -C $r push origin main; done", "/work/b", "main"),
+        ("git tag -a v1 -m x && git commit -m y", "/work/a", "GS-12-fix"),
+    ]
+
+
 def test_memory_writes(env):
     mem = "/home/u/.claude/projects/-work-a/memory"
     calls = [
@@ -622,7 +650,7 @@ def test_adds_error_column_to_old_db(env):
         "CREATE TABLE events(id INTEGER PRIMARY KEY, session_id TEXT, ts TEXT, role TEXT, kind TEXT, tool TEXT, text TEXT, ref TEXT)"
     )
     old.commit()
-    assert "error" in [r[1] for r in store.connect().execute("PRAGMA table_info(events)")]
+    assert {"error", "cwd", "branch"} <= {r[1] for r in store.connect().execute("PRAGMA table_info(events)")}
 
 
 def raw_lines(d, path):

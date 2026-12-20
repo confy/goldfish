@@ -10,8 +10,9 @@ CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, parent TEXT, cwd TEXT, 
     title TEXT, last_prompt TEXT, started TEXT, ended TEXT);
 
 -- kind: text, thinking, tool_use or tool_result. ref pairs a tool_use with its tool_result.
+-- cwd and branch as Claude Code saw them on that line; rows from before goldfish kept them have NULL.
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, session_id TEXT, ts TEXT,
-    role TEXT, kind TEXT, tool TEXT, text TEXT, ref TEXT, error INTEGER);
+    role TEXT, kind TEXT, tool TEXT, text TEXT, ref TEXT, error INTEGER, cwd TEXT, branch TEXT);
 CREATE INDEX IF NOT EXISTS events_session ON events(session_id, id);
 CREATE INDEX IF NOT EXISTS events_ref ON events(ref);
 
@@ -54,28 +55,35 @@ BEGIN IMMEDIATE;
 
 -- Text Claude Code wrote into the user's turn, from before ingest marked it.
 UPDATE events SET role = 'system' WHERE role = 'user' AND kind = 'text' AND is_harness(text);
+-- HEAD is a detached checkout or no repo, from before ingest dropped it.
+UPDATE sessions SET branch = NULL WHERE branch = 'HEAD';
 
 -- Failed tool calls with their output.
 DROP VIEW IF EXISTS errors;
 CREATE VIEW errors AS
-    SELECT r.id, r.session_id, r.ts, s.cwd, c.tool, c.text AS call, r.text AS result
+    SELECT r.id, r.session_id, r.ts, coalesce(r.cwd, s.cwd) AS cwd, c.tool, c.text AS call, r.text AS result
     FROM events r
     JOIN sessions s ON s.id = r.session_id
     LEFT JOIN events c ON c.ref = r.ref AND c.kind = 'tool_use'
     WHERE r.kind = 'tool_result' AND r.error;
 
--- Tool calls that change something outside the session, with their output.
+-- Tool calls that change something outside the session, with their output. cwd and branch are where the call
+-- ran, falling back to the session's last for old rows. A git call takes the branch git printed, if it did.
 DROP VIEW IF EXISTS actions;
 CREATE VIEW actions AS
-    SELECT c.id, c.session_id, c.ts, s.cwd, s.branch, c.tool, c.text AS call, r.text AS result, r.error
+    SELECT c.id, c.session_id, c.ts, coalesce(c.cwd, s.cwd) AS cwd,
+        coalesce(iif(c.tool = 'Bash' AND c.text LIKE '%git %' AND git_outcome(c.text), git_branch(r.text), NULL),
+            iif(c.cwd IS NULL, s.branch, c.branch)) AS branch,
+        c.tool, c.text AS call, r.text AS result, r.error
     FROM events c
     JOIN sessions s ON s.id = c.session_id
     LEFT JOIN events r ON r.ref = c.ref AND r.kind = 'tool_result'
     WHERE c.kind = 'tool_use' AND (
+        -- LIKE first: it's C, and the Python regex behind git_outcome costs ~1s over every Bash call
+        (c.tool = 'Bash' AND c.text LIKE '%git %' AND git_outcome(c.text))
         -- a Bash command that starts the call, or follows &&, ;, |, a newline, an env var or sudo
-        (c.tool = 'Bash' AND c.text REGEXP '(^command: |&& |; |\| |\n|=\S+ |sudo )('
-            || 'git (-C \S+ )?(commit|push|tag)\b'
-            || '|kubectl( -\S+(=\S+| \S+)?)* (apply|create|delete|patch|replace|edit|scale|annotate|label|set|cordon|uncordon|drain|rollout (restart|undo))\b'
+        OR (c.tool = 'Bash' AND c.text REGEXP '(^command: |&& |; |\| |\n|=\S+ |sudo )('
+            || 'kubectl( -\S+(=\S+| \S+)?)* (apply|create|delete|patch|replace|edit|scale|annotate|label|set|cordon|uncordon|drain|rollout (restart|undo))\b'
             || '|helm (install|upgrade|uninstall|rollback|delete)\b'
             || '|argocd app (sync|delete|rollback|set|create|terminate-op)\b'
             || '|(terraform|tofu) (apply|destroy|import)\b'
@@ -96,7 +104,7 @@ CREATE VIEW actions AS
 DROP VIEW IF EXISTS corrections;
 CREATE VIEW corrections AS
     SELECT id, session_id, ts, cwd, text, prev AS after FROM (
-        SELECT e.id, e.session_id, e.ts, s.cwd, e.role, e.kind, e.text, lag(e.text) OVER w AS prev
+        SELECT e.id, e.session_id, e.ts, coalesce(e.cwd, s.cwd) AS cwd, e.role, e.kind, e.text, lag(e.text) OVER w AS prev
         FROM events e
         JOIN sessions s ON s.id = e.session_id
         WHERE s.parent IS NULL AND e.kind IN ('text', 'tool_result')
@@ -126,24 +134,26 @@ CREATE VIEW last_used AS
 -- git commit, push and tag, with their output.
 DROP VIEW IF EXISTS outcomes;
 CREATE VIEW outcomes AS
-    SELECT c.id, c.session_id, c.ts, s.cwd, s.branch, c.text AS command, r.text AS result
+    SELECT c.id, c.session_id, c.ts, coalesce(c.cwd, s.cwd) AS cwd,
+        coalesce(git_branch(r.text), iif(c.cwd IS NULL, s.branch, c.branch)) AS branch,
+        c.text AS command, r.text AS result
     FROM events c
     JOIN sessions s ON s.id = c.session_id
     LEFT JOIN events r ON r.ref = c.ref AND r.kind = 'tool_result'
-    WHERE c.kind = 'tool_use' AND c.tool = 'Bash'
-        AND c.text REGEXP '(^command: |&& |; |\| |\n|=\S+ )git (-C \S+ )?(commit|push|tag)\b';
+    -- not built on actions: its other patterns double the cost
+    WHERE c.kind = 'tool_use' AND c.tool = 'Bash' AND c.text LIKE '%git %' AND git_outcome(c.text);
 
 -- Changes to memory/*.md files: Write and Edit calls with their path, then Bash commands that write one.
 DROP VIEW IF EXISTS memory;
 CREATE VIEW memory AS
     SELECT id, session_id, ts, cwd, tool, substr(rest, 1, instr(rest, char(10)) - 1) AS path, text
-    FROM (SELECT e.*, s.cwd, substr(e.text, instr(e.text, 'file_path: ') + 11) AS rest
+    FROM (SELECT e.id, e.session_id, e.ts, e.tool, e.text, coalesce(e.cwd, s.cwd) AS cwd, substr(e.text, instr(e.text, 'file_path: ') + 11) AS rest
         FROM events e
         JOIN sessions s ON s.id = e.session_id
         WHERE e.kind = 'tool_use' AND e.tool IN ('Write', 'Edit')
             AND e.text REGEXP '^(replace_all: \S+\n)?file_path: \S*/memory/[^/\n]+\.md\n')
     UNION ALL
-    SELECT e.id, e.session_id, e.ts, s.cwd, e.tool, NULL, e.text
+    SELECT e.id, e.session_id, e.ts, coalesce(e.cwd, s.cwd), e.tool, NULL, e.text
     FROM events e
     JOIN sessions s ON s.id = e.session_id
     WHERE e.kind = 'tool_use' AND e.tool = 'Bash'

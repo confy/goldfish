@@ -41,14 +41,14 @@ goldfish --version # version and the folder it runs from, a plugin cache folder 
 
 ```sql
 sessions(id, parent, cwd, branch, title, last_prompt, started, ended)  -- parent set for subagent logs
-events(id, session_id, ts, role, kind, tool, text, ref, error)  -- role: user|assistant|system, kind: text|thinking|tool_use|tool_result
+events(id, session_id, ts, role, kind, tool, text, ref, error, cwd, branch)  -- role: user|assistant|system, kind: text|thinking|tool_use|tool_result
                                                           -- ref pairs a tool_use with its tool_result, error = 1 on a failed result
 events_fts(prose, tool)                              -- FTS5 over events.text, tool calls and output in tool, rowid = events.id
 recalls(event_id, session_id, ts)                    -- each `goldfish read ID` an agent ran
 repos(cwd, repo)                                     -- repo is org/name, or the repo path if it has no remote
 tickets(session_id, key, ts)                         -- view: ticket keys of known projects, ts = first mention
 ticket_mentions(session_id, key, ts, branch)         -- every key-shaped match, branch = 1 if a git branch named it
-outcomes(id, session_id, ts, cwd, branch, command, result)  -- view: git commit/push/tag + output
+outcomes(id, session_id, ts, cwd, branch, command, result)  -- view: git commit/push/tag + output, cwd and branch where it ran
 memory(id, session_id, ts, cwd, tool, path, text)    -- view: Write/Edit/Bash changes to memory/*.md, path NULL for Bash
 usage(id, session_id, ts, tool, source)              -- view: tool calls, source = MCP server or skill name, else NULL
 context(session_id, first, peak)                     -- input tokens (incl. cache) on the first and largest turn
