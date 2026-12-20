@@ -107,6 +107,32 @@ def test_ingest(env):
     assert d.execute("SELECT text FROM events WHERE kind='tool_use'").fetchone() == ("command: make test",)
 
 
+def test_usage_and_context(env):
+    def turn(tokens, *content):
+        rec = assistant(*content)
+        rec["message"]["usage"] = {
+            "input_tokens": 2,
+            "cache_creation_input_tokens": tokens,
+            "cache_read_input_tokens": 0,
+        }
+        return rec
+
+    write(
+        env / "s1.jsonl",
+        user("which org"),
+        turn(100, {"type": "tool_use", "name": "mcp__Meraki_Full_API__getOrganizations", "input": {}}),
+        turn(300, {"type": "tool_use", "name": "Skill", "input": {"skill": "goldfish:memory", "args": "a\nb"}}),
+        turn(50, bash("ls")),
+    )
+    d = db()
+    assert d.execute("SELECT tool, source FROM usage ORDER BY id").fetchall() == [
+        ("mcp__Meraki_Full_API__getOrganizations", "Meraki_Full_API"),
+        ("Skill", "goldfish:memory"),
+        ("Bash", None),
+    ]
+    assert d.execute("SELECT first, peak FROM context WHERE session_id='s1'").fetchone() == (102, 302)
+
+
 def test_sync_is_incremental(env, capsys):
     path = env / "s1.jsonl"
     write(path, user("one"))

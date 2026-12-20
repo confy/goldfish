@@ -58,7 +58,14 @@ CREATE TABLE IF NOT EXISTS recalls(event_id INTEGER, session_id TEXT, ts TEXT);
 CREATE TABLE IF NOT EXISTS repos(cwd TEXT PRIMARY KEY, repo TEXT);
 CREATE TABLE IF NOT EXISTS ticket_mentions(session_id TEXT, key TEXT, ts TEXT, branch INTEGER,
     PRIMARY KEY(session_id, key));
+CREATE TABLE IF NOT EXISTS context(session_id TEXT PRIMARY KEY, first INTEGER, peak INTEGER);
 BEGIN IMMEDIATE;
+DROP VIEW IF EXISTS usage;
+CREATE VIEW usage AS
+    SELECT id, session_id, ts, tool, CASE
+        WHEN tool GLOB 'mcp__*' THEN substr(tool, 6, instr(substr(tool, 6), '__') - 1)
+        WHEN tool = 'Skill' THEN substr(rest, 1, instr(rest || char(10), char(10)) - 1) END AS source
+    FROM (SELECT *, substr(text, instr(text, 'skill: ') + 7) AS rest FROM events WHERE kind = 'tool_use');
 DROP VIEW IF EXISTS outcomes;
 CREATE VIEW outcomes AS
     SELECT c.id, c.session_id, c.ts, s.cwd, s.branch, c.text AS command, r.text AS result
@@ -200,8 +207,19 @@ def ingest(db, sid, rec):
             (rec.get("cwd"), rec.get("gitBranch") or None, ts, ts, sid),
         )
         add_tickets(db, [(sid, ts, rec.get("gitBranch"))], branch=1)
-        for block, tool, text, ref in blocks(rec.get("message") or {}):
-            if not text.strip():
+        message = rec.get("message") or {}
+        usage = message.get("usage") or {}
+        tokens = sum(
+            usage.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+        )
+        if kind == "assistant" and tokens:
+            db.execute(
+                "INSERT INTO context VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET peak = max(peak, excluded.peak)",
+                (sid, tokens, tokens),
+            )
+        for block, tool, text, ref in blocks(message):
+            # a tool call without arguments still happened
+            if not text.strip() and block != "tool_use":
                 continue
             db.execute(
                 "INSERT INTO events(session_id, ts, role, kind, tool, text, ref) VALUES (?, ?, ?, ?, ?, ?, ?)",

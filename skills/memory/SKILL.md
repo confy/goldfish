@@ -26,6 +26,8 @@ goldfish sql "SELECT ..."
 - Done or only discussed? Check `outcomes`: every git commit, push and tag with its output (SHA, branch, rejection). Confirm against `git log` in the repo.
 - Why does a memory note say what it says? Its frontmatter `originSessionId` is the session that wrote it. `memory` lists every Write and Edit to a `memory/*.md` file, and every Bash command that changes one (sed -i, mv, rm, redirects, inline Python). `read` the id for the conversation behind it. Bash rows have no `path`, so find a note's full history with `text LIKE '%<name>%'`.
 - `tickets` lists the Jira-style keys (GS-1379, SDK-108) each session mentions in its branch, prose or tool calls, with the first mention's time. Join on `session_id` to find every session about a ticket. A prefix counts as a project once a git branch used it, or it appears as 3+ keys across 3+ sessions; `ticket_mentions` keeps every raw match.
+- What gets used? `usage` is every tool call with its `source`: the MCP server for `mcp__*` tools, the skill name for `Skill`. Group by `source` and `ts` to find servers and skills nobody has called lately.
+- How big is a session's context? `context` has each session's tokens on its first turn (`first`, the fixed cost of the system prompt, tools, skills and hooks) and its largest turn (`peak`). A jump in `first` across sessions dates when something added to every session.
 - `repos` maps each cwd to its repo (org/name from origin), so worktrees, clones and submodule checkouts of one repo join together.
 
 ## Schema
@@ -41,6 +43,8 @@ tickets(session_id, key, ts)                         -- view: ticket keys of kno
 ticket_mentions(session_id, key, ts, branch)         -- every key-shaped match, branch = 1 if a git branch named it
 outcomes(id, session_id, ts, cwd, branch, command, result)  -- view: git commit/push/tag + output
 memory(id, session_id, ts, cwd, tool, path, text)    -- view: Write/Edit/Bash changes to memory/*.md, path NULL for Bash
+usage(id, session_id, ts, tool, source)              -- view: tool calls, source = MCP server or skill name, else NULL
+context(session_id, first, peak)                     -- input tokens (incl. cache) on the first and largest turn
 ```
 
 Timestamps are ISO 8601 UTC strings.
