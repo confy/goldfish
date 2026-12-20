@@ -14,7 +14,10 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["goldfish"]
+packages = ["goldfish"]
+
+[tool.setuptools.package-data]
+goldfish = ["schema.sql"]
 
 [dependency-groups]
 dev = ["pytest", "ruff"]

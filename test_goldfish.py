@@ -2,12 +2,15 @@ import io
 import json
 import lzma
 import os
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 import goldfish
+from goldfish import git, ingest, store, transcripts
+from goldfish.redact import redact
 
 
 def iso(days_ago=0):
@@ -59,26 +62,26 @@ def fake_git(cwd, *args):
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    monkeypatch.setattr(goldfish, "DB", tmp_path / "e.db")
-    monkeypatch.setattr(goldfish, "OLD_DB", tmp_path / "old" / "elephant.db")
-    monkeypatch.setattr(goldfish, "PROJECTS", tmp_path / "projects")
-    monkeypatch.setattr(goldfish, "git", fake_git)
+    monkeypatch.setattr(store, "DB", tmp_path / "e.db")
+    monkeypatch.setattr(store, "OLD_DB", tmp_path / "old" / "elephant.db")
+    monkeypatch.setattr(transcripts, "PROJECTS", tmp_path / "projects")
+    monkeypatch.setattr(git, "run", fake_git)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     return tmp_path / "projects" / "-work-a"
 
 
 def db():
-    d = goldfish.connect()
-    goldfish.sync(d)
+    d = store.connect()
+    transcripts.sync(d)
     return d
 
 
 def test_moves_old_db(env, tmp_path):
-    goldfish.OLD_DB.parent.mkdir()
-    goldfish.OLD_DB.write_text("")
+    store.OLD_DB.parent.mkdir()
+    store.OLD_DB.write_text("")
     (tmp_path / "old" / "elephant.db-wal").write_text("")
-    goldfish.connect()
-    assert not goldfish.OLD_DB.exists() and (tmp_path / "e.db-wal").exists()
+    store.connect()
+    assert not store.OLD_DB.exists() and (tmp_path / "e.db-wal").exists()
 
 
 def test_ingest(env):
@@ -155,16 +158,16 @@ def test_sync_is_incremental(env, capsys):
 
 def test_concurrent_sync_inserts_once(env, monkeypatch):
     write(env / "s1.jsonl", user("one"), user("two"))
-    ingest, pool, racer = goldfish.ingest, ThreadPoolExecutor(1), []
+    add_record, pool, racer = ingest.add_record, ThreadPoolExecutor(1), []
 
     def racing_ingest(*args):
         if not racer:
             # a second sync starts mid-transaction: it must wait, then see the new offset
-            racer.append(pool.submit(lambda: goldfish.sync(goldfish.connect())))
+            racer.append(pool.submit(lambda: transcripts.sync(store.connect())))
             wait(racer, timeout=0.2)
-        ingest(*args)
+        add_record(*args)
 
-    monkeypatch.setattr(goldfish, "ingest", racing_ingest)
+    monkeypatch.setattr(ingest, "add_record", racing_ingest)
     d = db()
     racer[0].result()
     assert d.execute("SELECT count(*) FROM events").fetchone() == (2,)
@@ -420,7 +423,7 @@ AWS_ID, AWS_SECRET = "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAM
     ],
 )
 def test_redact(text, want):
-    assert goldfish.redact(text) == want
+    assert redact(text) == want
 
 
 @pytest.mark.parametrize(
@@ -439,8 +442,8 @@ def test_redact(text, want):
     ],
 )
 def test_redact_every_token_format(token):
-    assert goldfish.redact(f"({token})") == "([REDACTED])"
-    assert goldfish.redact(f"x{token}") == f"x{token}"
+    assert redact(f"({token})") == "([REDACTED])"
+    assert redact(f"x{token}") == f"x{token}"
 
 
 @pytest.mark.parametrize(
@@ -455,7 +458,7 @@ def test_redact_every_token_format(token):
     ],
 )
 def test_redact_leaves_lookalikes(text):
-    assert goldfish.redact(text) == text
+    assert redact(text) == text
 
 
 def test_ingest_redacts(env):
@@ -466,10 +469,10 @@ def test_ingest_redacts(env):
 
 
 def test_schema_reapplied_only_when_changed(env, monkeypatch):
-    goldfish.connect().execute("DROP VIEW memory")
-    assert not goldfish.connect().execute("SELECT 1 FROM sqlite_master WHERE name='memory'").fetchone()
-    monkeypatch.setattr(goldfish, "SCHEMA", goldfish.SCHEMA + "\n")
-    assert goldfish.connect().execute("SELECT 1 FROM sqlite_master WHERE name='memory'").fetchone()
+    store.connect().execute("DROP VIEW memory")
+    assert not store.connect().execute("SELECT 1 FROM sqlite_master WHERE name='memory'").fetchone()
+    monkeypatch.setattr(store, "SCHEMA", store.SCHEMA + "\n")
+    assert store.connect().execute("SELECT 1 FROM sqlite_master WHERE name='memory'").fetchone()
 
 
 def tool(id, name, **args):
@@ -556,12 +559,12 @@ def test_corrections(env):
 
 
 def test_adds_error_column_to_old_db(env):
-    old = goldfish.sqlite3.connect(goldfish.DB)
+    old = sqlite3.connect(store.DB)
     old.execute(
         "CREATE TABLE events(id INTEGER PRIMARY KEY, session_id TEXT, ts TEXT, role TEXT, kind TEXT, tool TEXT, text TEXT, ref TEXT)"
     )
     old.commit()
-    assert "error" in [r[1] for r in goldfish.connect().execute("PRAGMA table_info(events)")]
+    assert "error" in [r[1] for r in store.connect().execute("PRAGMA table_info(events)")]
 
 
 def raw_lines(d, path):
@@ -581,16 +584,16 @@ def test_archive_backfills_then_compacts(env, monkeypatch):
     write(path, user("one"))
     d = db()
     d.execute("DELETE FROM raw")
-    monkeypatch.setattr(goldfish, "ARCHIVE_SECONDS", 0)
-    goldfish.sync(d)
+    monkeypatch.setattr(transcripts, "ARCHIVE_SECONDS", 0)
+    transcripts.sync(d)
     assert raw_lines(d, path) == []
-    monkeypatch.setattr(goldfish, "ARCHIVE_SECONDS", 2)
-    goldfish.sync(d)
+    monkeypatch.setattr(transcripts, "ARCHIVE_SECONDS", 2)
+    transcripts.sync(d)
     write(path, user("two"), mode="a")
-    goldfish.sync(d)
+    transcripts.sync(d)
     assert d.execute("SELECT count(*) FROM raw").fetchone()[0] == 2
     os.utime(path, (0, 0))
-    goldfish.sync(d)
+    transcripts.sync(d)
     assert d.execute("SELECT offset FROM raw").fetchall() == [(0,)]
     assert [json.loads(line)["message"]["content"] for line in raw_lines(d, path)] == ["one", "two"]
 
@@ -604,12 +607,12 @@ def test_rebuild_rederives_and_keeps_recalls(env, capsys):
     # Claude Code moved s1 to another project dir and kept writing: sync ingests both copies
     write(env.parent / "-work-b" / "s1.jsonl", *[json.loads(x) for x in (env / "s1.jsonl").read_text().splitlines()])
     write(env.parent / "-work-b" / "s1.jsonl", user("after the move"), mode="a")
-    goldfish.sync(d)
+    transcripts.sync(d)
     d.execute("DELETE FROM raw WHERE path LIKE '%gone.jsonl'")
     (env / "gone.jsonl").unlink()
     # stands in for a parser that used to drop this event
     d.execute("DELETE FROM events WHERE text='the flaky test is a race'")
-    goldfish.cmd_rebuild(d, None)
+    goldfish.main(["rebuild"])
     texts = [r[0] for r in d.execute("SELECT text FROM events WHERE session_id='s1' ORDER BY id")]
     assert texts == ["the flaky test is a race", "fixed it", "after the move"]
     assert d.execute("SELECT count(*) FROM events WHERE session_id='gone'").fetchone()[0] == 1
