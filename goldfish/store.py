@@ -6,6 +6,8 @@ import re
 import sqlite3
 import zlib
 
+from .ingest import is_harness
+
 DB = os.path.expanduser(os.environ.get("GOLDFISH_DB", "~/.local/share/goldfish/goldfish.db"))
 OLD_DB = os.path.expanduser("~/.local/share/elephant/elephant.db")
 
@@ -43,6 +45,7 @@ def connect_readonly():
 def add_functions(db):
     db.create_function("regexp", 2, regexp, deterministic=True)
     db.create_function("ln", 1, math.log, deterministic=True)
+    db.create_function("is_harness", 1, is_harness, deterministic=True)
 
 
 def regexp(pattern, value):

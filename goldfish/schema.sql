@@ -52,6 +52,9 @@ CREATE TABLE IF NOT EXISTS loaded(session_id TEXT, ts TEXT, kind TEXT, name TEXT
 -- Views are dropped and recreated, so editing one here is enough to change it.
 BEGIN IMMEDIATE;
 
+-- Text Claude Code wrote into the user's turn, from before ingest marked it.
+UPDATE events SET role = 'system' WHERE role = 'user' AND kind = 'text' AND is_harness(text);
+
 -- Failed tool calls with their output.
 DROP VIEW IF EXISTS errors;
 CREATE VIEW errors AS
@@ -100,7 +103,6 @@ CREATE VIEW corrections AS
         WINDOW w AS (PARTITION BY e.session_id ORDER BY e.id))
     WHERE role = 'user' AND kind = 'text'
         AND ltrim(text, ' ' || char(9) || char(10)) NOT LIKE '<%'
-        AND text NOT LIKE '[Request interrupted%'
         AND (prev LIKE '[Request interrupted%' OR prev LIKE 'The user doesn''t want to proceed%'
             OR text REGEXP '(?i)^\W*(no|nope|don''t|do not|stop|wrong|not that|that''s not|actually|why did you|undo|revert)\b');
 

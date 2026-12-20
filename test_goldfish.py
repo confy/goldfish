@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 import goldfish
-from goldfish import git, ingest, store, transcripts
+from goldfish import cli, git, ingest, store, transcripts
 from goldfish.redact import redact
 
 
@@ -231,7 +231,63 @@ def test_search_falls_back_to_any_term(env, capsys):
     out = capsys.readouterr().out.splitlines()
     assert "crashes" in out[1] and out[2] == "-- some terms only --" and "fine" in out[4]
     goldfish.main(["search", '"parser segfault"'])
-    assert capsys.readouterr().out == ""
+    assert capsys.readouterr().out == "no matches\n"
+
+
+def test_search_rejects_bad_queries(env, capsys):
+    write(env / "s1.jsonl", user("hello"))
+    assert goldfish.main(["search", "  "]) == 2
+    assert "empty query" in capsys.readouterr().err
+    goldfish.main(["search", "* AND"])  # invalid FTS5, and quoted it matches nothing
+    assert capsys.readouterr().out == "no matches\n"
+
+
+def test_search_skips_goldfish_calls(env, capsys):
+    call = lambda ref, cmd: {"type": "tool_use", "id": ref, "name": "Bash", "input": {"command": cmd}}
+    write(
+        env / "s1.jsonl",
+        assistant(call("t1", "goldfish search flaky"), call("t2", "cd x && ~/bin/goldfish read 5")),
+        results(("t1", "flaky test from an older session", False), ("t2", "flaky again", False)),
+        assistant(call("t3", "pytest -k flaky"), call("t4", "python -c 'import goldfish; goldfish.main()' . search x")),
+        results(("t3", "1 flaky failed", False), ("t4", "flaky from a dev run", False)),
+    )
+    goldfish.main(["search", "flaky", "--all"])
+    out = capsys.readouterr().out
+    assert "pytest" in out and "1 [flaky] failed" in out
+    assert "older session" not in out and "again" not in out and "dev run" not in out and "goldfish" not in out
+
+
+def test_harness_text_is_system(env, capsys):
+    write(
+        env / "s1.jsonl",
+        user("<task-notification>bounds job done</task-notification>"),
+        user(
+            [
+                {"type": "text", "text": "<system-reminder>bounds</system-reminder>"},
+                {"type": "text", "text": "fix bounds"},
+            ]
+        ),
+        user("\n<local-command-stdout>bounds</local-command-stdout>"),
+        user("<command-name>/review</command-name><command-args>bounds</command-args>"),
+        user("<pasted_content>bounds log</pasted_content>"),
+        user("[Request interrupted by user]"),
+    )
+    d = db()
+    roles = d.execute("SELECT role, count(*) FROM events GROUP BY role ORDER BY role").fetchall()
+    assert roles == [("system", 4), ("user", 3)]
+    # rows from before ingest marked them are fixed when the schema is applied
+    d.execute("UPDATE events SET role = 'user'")
+    d.execute("PRAGMA user_version = 0")
+    assert store.connect().execute("SELECT count(*) FROM events WHERE role = 'system'").fetchone() == (4,)
+    goldfish.main(["search", "bounds", "-k", "text", "-r", "user", "--all"])
+    out = capsys.readouterr().out
+    assert "fix" in out and "/review" in out and "pasted" in out and "job done" not in out
+
+
+def test_version(capsys):
+    with pytest.raises(SystemExit):
+        goldfish.main(["--version"])
+    assert capsys.readouterr().out.startswith(f"goldfish {cli.VERSION} from ")
 
 
 def test_search_skips_current_session(env, capsys, monkeypatch):
@@ -296,6 +352,7 @@ def test_digest(env, capsys, monkeypatch):
     write(env / "stub.jsonl", user("stub"))
     write(env / "long.jsonl", user("<command-name>/clear</command-name>"), *[user("long untitled prompt")] * 4)
     write(env / "s3.jsonl", user("current session"))
+    write(env / "s4.jsonl", assistant(bash(f"goldfish read {fix}"), bash(f"goldfish read {fix}"), ts=iso(1)))
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"cwd": "/work/a", "session_id": "s3"})))
     goldfish.main(["digest"])
     out = capsys.readouterr().out
@@ -305,7 +362,7 @@ def test_digest(env, capsys, monkeypatch):
     assert "Wrong repo" not in out and "stub" not in out and "<command-name>" not in out
     assert "long untitled prompt" in out
     assert "current session" not in out and "  s3" not in out
-    assert f"{fix}  " in out and "bounds check fixed it" in out and "(1x)" in out
+    assert f"{fix}  " in out and "bounds check fixed it" in out and "(2 sessions)" in out
     assert "ancient thing" not in out.split("Often recalled")[1]
 
 

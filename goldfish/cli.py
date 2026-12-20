@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 
 from . import git, store, transcripts
 
+VERSION = "0.5.0"
 READ_TRUNCATE = 2000
 SQL_ROW_LIMIT = 200
 
@@ -22,6 +23,8 @@ IS_REAL_SESSION = """s.parent IS NULL AND s.started IS NOT NULL
     AND (s.title IS NOT NULL OR (SELECT count(*) FROM events WHERE session_id = s.id) > 3)"""
 # filters on a cwd or repo substring, as :p
 IN_PROJECT = "(coalesce(s.cwd, '') LIKE :p OR coalesce(p.repo, '') LIKE :p)"
+# the plugin or checkout this runs from: a plugin cache path ends in the commit it was installed at
+PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def main(argv=None):
@@ -33,6 +36,7 @@ def main(argv=None):
 
 def parser():
     p = argparse.ArgumentParser(prog="goldfish", description="Search and read past Claude Code sessions.")
+    p.add_argument("--version", action="version", version=f"goldfish {VERSION} from {home(PACKAGE_ROOT)}")
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("digest", help="SessionStart hook: recent sessions and often recalled events")
@@ -47,7 +51,7 @@ def parser():
     s.add_argument("query")
     s.add_argument("-p", default="", help="cwd or repo substring")
     s.add_argument("-k", choices=["text", "thinking", "tool_use", "tool_result"])
-    s.add_argument("-r", choices=["user", "assistant"], help="tool results count as user")
+    s.add_argument("-r", choices=["user", "assistant", "system"], help="tool results count as user")
     s.add_argument("--all", action="store_true", help="every hit, not one per session")
     s.add_argument("-n", type=int, default=10)
     s.set_defaults(run=search)
@@ -80,15 +84,16 @@ DIGEST_SESSIONS = f"""
     WHERE {IS_REAL_SESSION} AND s.id IS NOT :current AND (s.cwd = :cwd OR p.repo = :repo)
     ORDER BY s.ended DESC LIMIT 20"""
 
-# events that `goldfish read` was pointed at most, from sessions in this repo
+# events that `goldfish read` was pointed at from 2+ sessions in this repo. One session rereading an id,
+# or testing goldfish, is not a pattern.
 OFTEN_RECALLED = """
-    SELECT r.event_id, e.ts, e.text, count(*) AS n
+    SELECT r.event_id, e.ts, e.text, count(DISTINCT r.session_id) AS n
     FROM recalls r
     JOIN sessions s ON s.id = r.session_id
     JOIN events e ON e.id = r.event_id
     LEFT JOIN repos p ON p.cwd = s.cwd
     WHERE (s.cwd = :cwd OR p.repo = :repo) AND r.ts >= :since
-    GROUP BY r.event_id ORDER BY n DESC, max(r.ts) DESC LIMIT 3"""
+    GROUP BY r.event_id HAVING n >= 2 ORDER BY n DESC, max(r.ts) DESC LIMIT 3"""
 
 
 def digest(db, args):
@@ -118,7 +123,7 @@ def digest(db, args):
     if recalled:
         print("Often recalled here (goldfish read ID):")
         for event_id, ts, text, n in recalled:
-            print(f"  {event_id}  {day(ts)}  {oneline(text, 80)}  ({n}x)")
+            print(f"  {event_id}  {day(ts)}  {oneline(text, 80)}  ({n} sessions)")
 
 
 # sessions
@@ -138,6 +143,11 @@ def sessions(db, args):
 
 # search
 
+# a goldfish command in a Bash call, also as bin/goldfish, after &&, ; or | or inside $( ), or run as goldfish.main()
+GOLDFISH_CALL = (
+    r"(^command: |[\s;&|(/])(goldfish|elephant) (search|read|sessions|sql|digest|rebuild)\b|goldfish\.main\("
+)
+
 # The best hit per session (or every hit with :all), ranked by bm25 with prose weighted over tool calls
 # and output. rank is negative, so scaling it by hits lifts sessions with many hits a little.
 SEARCH = f"""
@@ -152,6 +162,9 @@ SEARCH = f"""
         WHERE events_fts MATCH :q AND events_fts.rank MATCH 'bm25(1.0, 0.5)'
             AND {IN_PROJECT}
             AND e.kind LIKE :k AND e.role LIKE :r AND coalesce(s.parent, s.id) IS NOT :current
+            -- goldfish's own calls and their output only echo older sessions
+            AND NOT EXISTS (SELECT 1 FROM events c WHERE c.ref = e.ref AND c.kind = 'tool_use' AND c.tool = 'Bash'
+                AND c.text REGEXP '{GOLDFISH_CALL}')
     ),
     top AS (
         SELECT *, rank * (1 + 0.2 * ln(hits)) AS score FROM matches
@@ -177,6 +190,9 @@ def search(db, args):
         "current": current_session(),
     }
     terms = args.query.split()
+    if not terms:
+        print("goldfish: empty query", file=sys.stderr)
+        return 2
     try:
         rows = db.execute(SEARCH, {**params, "q": args.query}).fetchall()
     except sqlite3.OperationalError:
@@ -191,6 +207,8 @@ def search(db, args):
         partial = [r for r in db.execute(SEARCH, {**params, "q": quote(terms, " OR ")}) if r[key] not in seen]
         partial = partial[: args.n - len(rows)]
 
+    if not rows and not partial:
+        print("no matches")
     for i, (event_id, _, ts, cwd, title, kind, snippet, hits) in enumerate(rows + partial):
         if i == len(rows):
             print("-- some terms only --")

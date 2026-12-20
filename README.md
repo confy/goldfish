@@ -39,6 +39,8 @@ goldfish read 14831                      # events around a hit
 goldfish sessions -p myrepo              # session titles, newest first
 goldfish sql "SELECT * FROM outcomes"    # read-only SQL
 goldfish rebuild                         # re-derive every session after an upgrade
+goldfish digest                          # what the SessionStart hook prints
+goldfish --version                       # version and where it runs from
 ```
 
 [skills/memory/SKILL.md](skills/memory/SKILL.md) lists every flag and the schema.

@@ -10,11 +10,13 @@ Every Claude Code session on this machine is in one SQLite DB: user and assistan
 ## Commands
 
 ```
-goldfish search QUERY [-p CWD_OR_REPO] [-k text|thinking|tool_use|tool_result] [-r user|assistant] [--all] [-n 10]
+goldfish search QUERY [-p CWD_OR_REPO] [-k text|thinking|tool_use|tool_result] [-r user|assistant|system] [--all] [-n 10]
 goldfish read ID [-b 5] [-a 15] [--full]
 goldfish sessions [-p CWD_OR_REPO] [-n 20]
 goldfish sql "SELECT ..."
 goldfish rebuild   # re-derive every session from the kept transcript lines, after a goldfish upgrade
+goldfish digest    # what the SessionStart hook prints: recent sessions here, ids recalled from 2+ sessions
+goldfish --version # version and the folder it runs from, a plugin cache folder ends in the commit
 ```
 
 - Start with `search`, then `read` the ids that look right. `read` shows the events around an id in the same session.
@@ -22,7 +24,8 @@ goldfish rebuild   # re-derive every session from the kept transcript lines, aft
 - `search` shows the best hit per session and how many more it has. `--all` lists every hit. Prose ranks above tool calls and output, and sessions with more hits rank higher.
 - `-p` (search and sessions) matches the cwd or the repo (org/name), so `-p lumotive-lidar-sdk` finds every checkout of it.
 - `-k text` keeps to prose (what was said and decided). `-k tool_result` finds what commands printed.
-- `-r assistant` drops the user's prompts and pastes. Tool output counts as `user`, so `-k text -r user` is only what the user typed.
+- `-r assistant` drops the user's prompts and pastes. Tool output counts as `user`. Text Claude Code wrote into the user's turn (task notifications, command output, system reminders, interrupts) is `system`, so `-k text -r user` is what the user typed or pasted, slash commands included.
+- `search` leaves out goldfish's own calls and their output, which only repeat older sessions. Use `sql` to find those.
 - `sql` is read-only and capped at 200 rows. Use it for timelines, counts and joins.
 - Done or only discussed? Check `outcomes`: every git commit, push and tag with its output (SHA, branch, rejection). Confirm against `git log` in the repo.
 - Why does a memory note say what it says? Its frontmatter `originSessionId` is the session that wrote it. `memory` lists every Write and Edit to a `memory/*.md` file, and every Bash command that changes one (sed -i, mv, rm, redirects, inline Python). `read` the id for the conversation behind it. Bash rows have no `path`, so find a note's full history with `text LIKE '%<name>%'`.
@@ -38,7 +41,7 @@ goldfish rebuild   # re-derive every session from the kept transcript lines, aft
 
 ```sql
 sessions(id, parent, cwd, branch, title, last_prompt, started, ended)  -- parent set for subagent logs
-events(id, session_id, ts, role, kind, tool, text, ref, error)  -- kind: text|thinking|tool_use|tool_result
+events(id, session_id, ts, role, kind, tool, text, ref, error)  -- role: user|assistant|system, kind: text|thinking|tool_use|tool_result
                                                           -- ref pairs a tool_use with its tool_result, error = 1 on a failed result
 events_fts(prose, tool)                              -- FTS5 over events.text, tool calls and output in tool, rowid = events.id
 recalls(event_id, session_id, ts)                    -- each `goldfish read ID` an agent ran

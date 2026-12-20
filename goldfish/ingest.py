@@ -9,6 +9,16 @@ from .redact import redact
 RECALL = re.compile(r"\b(?:goldfish|elephant) read (\d+)")
 # Jira-style keys. Not after a dash or $( or before .digit, so TCB-SDK-1.0.0, awk's $(NF-1) and JP-6.2 aren't keys.
 TICKET = re.compile(r"(?<![\w-])(?<!\$\()[A-Z]{2,10}-[1-9][0-9]{0,5}\b(?!\.\d)")
+# user-role text that Claude Code wrote, not the user: stored with role 'system'. Slash commands, `!` input
+# and pastes are the user's own.
+HARNESS = re.compile(
+    r"\s*(<(task-notification|system-reminder|local-command-(stdout|stderr|caveat)|bash-(stdout|stderr)|ide_\w+)>"
+    r"|\[Request interrupted by user|This session is being continued from a previous conversation)"
+)
+
+
+def is_harness(text):
+    return HARNESS.match(text or "") is not None
 
 
 def add_records(db, session_id, records):
@@ -54,9 +64,10 @@ def add_message(db, session_id, rec):
         # a tool call without arguments still happened
         if kind != "tool_use" and not text.strip():
             continue
+        by = "system" if role == "user" and kind == "text" and is_harness(text) else role
         db.execute(
             "INSERT INTO events(session_id, ts, role, kind, tool, text, ref, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (session_id, ts, role, kind, tool, redact(text), ref, error),
+            (session_id, ts, by, kind, tool, redact(text), ref, error),
         )
         if kind in ("text", "tool_use"):
             add_tickets(db, session_id, ts, text)

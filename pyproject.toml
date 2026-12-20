@@ -1,6 +1,6 @@
 [project]
 name = "goldfish"
-version = "0.4.0"
+dynamic = ["version"]
 description = "Search and read past Claude Code sessions from a SQLite copy of the transcripts"
 readme = "README.md"
 license = "MIT"
@@ -15,6 +15,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["goldfish"]
+
+[tool.setuptools.dynamic]
+version = { attr = "goldfish.cli.VERSION" }
 
 [tool.setuptools.package-data]
 goldfish = ["schema.sql"]
